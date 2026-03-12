@@ -6,6 +6,7 @@ const PLAYER_HEIGHT = 1.55;
 const AVATAR_BALL_RADIUS = 0.75;
 const AVATAR_LABEL_Y = 1.15;
 const GROUND_CONTACT_VISUAL_BIAS = 0.03;
+const PENGUIN_BODY_RADIUS = 0.58;
 const LABEL_PIXELS_TO_WORLD_X = 1.9 / 384;
 const LABEL_PIXELS_TO_WORLD_Y = 0.48 / 96;
 const AVATAR_PATTERNS = new Set(["stripes", "checker"]);
@@ -78,10 +79,10 @@ terrainGeometry.computeVertexNormals();
 const terrainDetailTexture = createTerrainDetailTexture(renderer);
 
 const terrainMaterial = new THREE.MeshStandardMaterial({
-  color: 0x6f8f58,
+  color: 0xff8533,
   map: terrainDetailTexture,
   bumpMap: terrainDetailTexture,
-  bumpScale: 0.45,
+  bumpScale: 0.1,
   roughness: 0.88,
   metalness: 0.02,
 });
@@ -89,6 +90,8 @@ const terrainMaterial = new THREE.MeshStandardMaterial({
 const terrain = new THREE.Mesh(terrainGeometry, terrainMaterial);
 terrain.receiveShadow = true;
 scene.add(terrain);
+
+const mrPenguin = createMrPenguin();
 
 const skyDome = new THREE.Mesh(
   new THREE.SphereGeometry(900, 32, 16),
@@ -132,6 +135,8 @@ const net = {
   playersById: new Map(),
   samplesByPlayerId: new Map(),
   playerAvatarsById: new Map(),
+  penguinState: null,
+  penguinSamples: [],
   latestServerTick: 0,
   lastStateAtMs: 0,
   sentInputs: 0,
@@ -281,6 +286,7 @@ function animate() {
   sendInputTicks(dt);
   syncLocalPlayerFromServer();
   syncRenderedPlayersFromServer();
+  updateMrPenguin(dt);
   updateNetDebug();
 
   lookDirection.set(
@@ -341,6 +347,9 @@ function connectToServer() {
     net.playerId = null;
     net.playersById.clear();
     net.samplesByPlayerId.clear();
+    net.penguinState = null;
+    net.penguinSamples = [];
+    mrPenguin.root.visible = false;
     for (const playerId of net.playerAvatarsById.keys()) {
       removePlayerAvatar(playerId);
     }
@@ -370,12 +379,15 @@ function onServerMessage(message) {
     }
     net.playersById.clear();
     net.samplesByPlayerId.clear();
+    net.penguinState = null;
+    net.penguinSamples = [];
     for (const playerId of net.playerAvatarsById.keys()) {
       removePlayerAvatar(playerId);
     }
 
     const snapshotPlayers = Array.isArray(message.snapshot?.players) ? message.snapshot.players : [];
     applyServerPlayerStates(snapshotPlayers, message.snapshot?.tick, { replaceAll: true });
+    applyServerPenguinState(message.snapshot?.penguin, message.snapshot?.tick, { replaceAll: true });
     return;
   }
 
@@ -396,18 +408,21 @@ function onServerMessage(message) {
   if (message.type === "snapshot") {
     const nextPlayers = Array.isArray(message.players) ? message.players : [];
     applyServerPlayerStates(nextPlayers, message.tick, { replaceAll: true });
+    applyServerPenguinState(message.penguin, message.tick, { replaceAll: true });
     return;
   }
 
   if (message.type === "delta") {
     const nextPlayers = Array.isArray(message.players) ? message.players : [];
     applyServerPlayerStates(nextPlayers, message.tick);
+    applyServerPenguinState(message.penguin, message.tick);
     return;
   }
 
   if (message.type === "state") {
     const nextPlayers = Array.isArray(message.players) ? message.players : [];
     applyServerPlayerStates(nextPlayers, message.tick);
+    applyServerPenguinState(message.penguin, message.tick);
     return;
   }
 
@@ -473,6 +488,46 @@ function pushSample(playerId, state, tick, nowMs) {
     net.samplesByPlayerId.set(playerId, samples);
   }
 
+  const last = samples[samples.length - 1];
+  if (last && last.tick === sample.tick) {
+    samples[samples.length - 1] = sample;
+  } else {
+    samples.push(sample);
+  }
+
+  if (samples.length > 40) {
+    samples.splice(0, samples.length - 40);
+  }
+}
+
+function applyServerPenguinState(state, tick, options = {}) {
+  if (!state || state.kind !== "penguin" || !state.position) {
+    if (options.replaceAll === true) {
+      net.penguinState = null;
+      net.penguinSamples = [];
+      mrPenguin.root.visible = false;
+    }
+    return;
+  }
+
+  net.penguinState = state;
+  pushPenguinSample(state, tick, performance.now());
+  mrPenguin.root.visible = true;
+}
+
+function pushPenguinSample(state, tick, nowMs) {
+  const position = state.position;
+  const sample = {
+    tick: Number.isFinite(tick) ? tick : net.latestServerTick,
+    atMs: nowMs,
+    x: Number(position.x) || 0,
+    y: Number(position.y) || 0,
+    z: Number(position.z) || 0,
+    yaw: Number(state.yaw) || 0,
+    state: state.state === "walk" ? "walk" : "idle",
+  };
+
+  const samples = net.penguinSamples;
   const last = samples[samples.length - 1];
   if (last && last.tick === sample.tick) {
     samples[samples.length - 1] = sample;
@@ -664,6 +719,225 @@ function getOrCreatePlayerAvatar(playerId) {
   };
   net.playerAvatarsById.set(playerId, avatar);
   return avatar;
+}
+
+function createMrPenguin() {
+  const root = new THREE.Group();
+  root.position.set(4, 0, -6);
+  root.visible = false;
+
+  const sway = new THREE.Group();
+  root.add(sway);
+
+  const bodyMaterial = new THREE.MeshStandardMaterial({
+    color: 0x181b22,
+    roughness: 0.72,
+    metalness: 0.04,
+  });
+  const bellyMaterial = new THREE.MeshStandardMaterial({
+    color: 0xf7fbff,
+    roughness: 0.5,
+    metalness: 0.01,
+  });
+  const beakMaterial = new THREE.MeshStandardMaterial({
+    color: 0xff9a2f,
+    roughness: 0.46,
+    metalness: 0.02,
+  });
+  const footMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffa63a,
+    roughness: 0.58,
+    metalness: 0.02,
+  });
+  const eyeMaterial = new THREE.MeshStandardMaterial({
+    color: 0x121212,
+    roughness: 0.28,
+    metalness: 0.04,
+  });
+
+  const body = new THREE.Mesh(new THREE.SphereGeometry(PENGUIN_BODY_RADIUS, 24, 20), bodyMaterial);
+  body.castShadow = true;
+  body.scale.set(0.82, 0.96, 0.82);
+  sway.add(body);
+
+  const belly = new THREE.Mesh(new THREE.SphereGeometry(PENGUIN_BODY_RADIUS * 0.72, 20, 16), bellyMaterial);
+  belly.castShadow = true;
+  belly.position.set(0, -0.02, 0.24);
+  belly.scale.set(0.66, 0.8, 0.34);
+  sway.add(belly);
+
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.43, 24, 20), bodyMaterial);
+  head.castShadow = true;
+  head.position.set(0, 0.62, 0.1);
+  sway.add(head);
+
+  const faceMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.26,
+    metalness: 0.01,
+  });
+  const face = new THREE.Mesh(new THREE.SphereGeometry(0.28, 20, 18), faceMaterial);
+  face.castShadow = true;
+  face.position.set(0, 0.58, 0.3);
+  face.scale.set(0.96, 0.9, 0.58);
+  sway.add(face);
+
+  const beak = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.28, 5), beakMaterial);
+  beak.castShadow = true;
+  beak.position.set(0, 0.56, 0.49);
+  beak.rotation.x = Math.PI / 2;
+  sway.add(beak);
+
+  const eyeWhiteMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.2,
+    metalness: 0.02,
+  });
+  const eyeWhiteGeometry = new THREE.SphereGeometry(0.072, 14, 12);
+  const leftEyeWhite = new THREE.Mesh(eyeWhiteGeometry, eyeWhiteMaterial);
+  leftEyeWhite.position.set(-0.11, 0.64, 0.465);
+  leftEyeWhite.scale.set(1.02, 1.02, 0.82);
+  const rightEyeWhite = leftEyeWhite.clone();
+  rightEyeWhite.position.x = 0.11;
+
+  const eyeGeometry = new THREE.SphereGeometry(0.022, 12, 10);
+  const leftEye = new THREE.Mesh(eyeGeometry, eyeMaterial);
+  leftEye.position.set(-0.11, 0.64, 0.525);
+  const rightEye = leftEye.clone();
+  rightEye.position.x = 0.11;
+  sway.add(leftEyeWhite, rightEyeWhite, leftEye, rightEye);
+
+  const blushMaterial = new THREE.MeshStandardMaterial({
+    color: 0xffa0b1,
+    roughness: 0.4,
+    metalness: 0.01,
+    transparent: true,
+    opacity: 0.82,
+  });
+  const blushGeometry = new THREE.SphereGeometry(0.055, 12, 10);
+  const leftBlush = new THREE.Mesh(blushGeometry, blushMaterial);
+  leftBlush.position.set(-0.2, 0.51, 0.41);
+  leftBlush.scale.set(1.05, 0.62, 0.26);
+  const rightBlush = leftBlush.clone();
+  rightBlush.position.x = 0.22;
+  sway.add(leftBlush, rightBlush);
+
+  const wingGeometry = new THREE.SphereGeometry(0.2, 16, 14);
+  const leftWing = new THREE.Mesh(wingGeometry, bodyMaterial);
+  leftWing.castShadow = true;
+  leftWing.position.set(-0.38, 0.0, 0.04);
+  leftWing.scale.set(0.3, 1.02, 0.58);
+  leftWing.rotation.z = 0.58;
+  const rightWing = leftWing.clone();
+  rightWing.position.x = 0.46;
+  rightWing.rotation.z = -0.58;
+  sway.add(leftWing, rightWing);
+
+  const footGeometry = new THREE.SphereGeometry(0.12, 14, 12);
+  const leftFoot = new THREE.Mesh(footGeometry, footMaterial);
+  leftFoot.castShadow = true;
+  leftFoot.position.set(-0.12, -0.52, 0.12);
+  leftFoot.scale.set(0.96, 0.28, 1.45);
+  const rightFoot = leftFoot.clone();
+  rightFoot.position.x = 0.12;
+  sway.add(leftFoot, rightFoot);
+
+  const tuftMaterial = new THREE.MeshStandardMaterial({
+    color: 0x22262e,
+    roughness: 0.72,
+    metalness: 0.02,
+  });
+  const leftTuft = new THREE.Mesh(new THREE.CapsuleGeometry(0.018, 0.12, 3, 6), tuftMaterial);
+  leftTuft.position.set(-0.045, 1.03, 0.02);
+  leftTuft.rotation.z = 0.32;
+  const midTuft = leftTuft.clone();
+  midTuft.position.x = 0;
+  midTuft.rotation.z = 0;
+  const rightTuft = leftTuft.clone();
+  rightTuft.position.x = 0.05;
+  rightTuft.rotation.z = -0.32;
+  sway.add(leftTuft, midTuft, rightTuft);
+
+  const label = createAvatarLabelSprite();
+  label.position.set(0, 1.36, 0);
+  root.add(label);
+
+  scene.add(root);
+
+  const initialYaw = 0;
+  root.rotation.y = initialYaw;
+
+  const penguinLabel = {
+    label,
+    labelTexture: label.material.map,
+    labelCanvas: label.userData.labelCanvas,
+    labelCtx: label.userData.labelCtx,
+    labelName: "",
+  };
+  updateAvatarLabel(penguinLabel, "Mr. Penguin");
+
+  return {
+    root,
+    sway,
+    label,
+    leftEye,
+    rightEye,
+    leftWing,
+    rightWing,
+    leftFoot,
+    rightFoot,
+    phase: Math.random() * Math.PI * 2,
+    blink: Math.random() * 1.5,
+    lastX: root.position.x,
+    lastZ: root.position.z,
+  };
+}
+
+function updateMrPenguin(dt) {
+  const sample = sampleInterpolatedPenguin();
+  const authoritative = net.penguinState;
+  if (!sample && !authoritative?.position) {
+    mrPenguin.root.visible = false;
+    return;
+  }
+
+  const x = sample ? sample.x : Number(authoritative.position.x) || 0;
+  const z = sample ? sample.z : Number(authoritative.position.z) || 0;
+  const y = sample ? sample.y : Number(authoritative.position.y) || 0;
+  const yaw = sample ? sample.yaw : Number(authoritative.yaw) || 0;
+  const state = sample?.state ?? authoritative?.state ?? "idle";
+
+  const dx = x - mrPenguin.lastX;
+  const dz = z - mrPenguin.lastZ;
+  mrPenguin.lastX = x;
+  mrPenguin.lastZ = z;
+  const horizontalSpeed = dt > 0 ? Math.hypot(dx, dz) / dt : 0;
+  const walking = state === "walk" || horizontalSpeed > 0.2;
+
+  mrPenguin.root.position.x = x;
+  mrPenguin.root.position.z = z;
+  mrPenguin.root.rotation.y = yaw;
+  const groundY = terrainBaseForSphereAt(x, z, PENGUIN_BODY_RADIUS);
+  mrPenguin.root.position.y = groundY + PENGUIN_BODY_RADIUS + 0.08;
+  mrPenguin.root.visible = true;
+
+  mrPenguin.phase += dt * (walking ? 9.2 : 2.2);
+  const walkCycle = Math.sin(mrPenguin.phase);
+  const bounce = walking ? Math.abs(walkCycle) * 0.075 : Math.sin(mrPenguin.phase * 0.55) * 0.024;
+  const swayAngle = walking ? walkCycle * 0.12 : Math.sin(mrPenguin.phase * 0.35) * 0.025;
+  mrPenguin.sway.position.y = bounce;
+  mrPenguin.sway.rotation.z = swayAngle;
+  mrPenguin.leftWing.rotation.z = 0.58 + (walking ? walkCycle * 0.22 : 0.12);
+  mrPenguin.rightWing.rotation.z = -0.58 - (walking ? walkCycle * 0.22 : 0.12);
+  mrPenguin.leftFoot.position.z = 0.16 + (walking ? walkCycle * 0.075 : 0);
+  mrPenguin.rightFoot.position.z = 0.16 - (walking ? walkCycle * 0.075 : 0);
+  mrPenguin.blink -= dt;
+  const blinkScale = mrPenguin.blink <= 0 ? 0.14 : 1;
+  if (mrPenguin.blink <= -0.12) {
+    mrPenguin.blink = 2.2 + Math.random() * 2.4;
+  }
+  mrPenguin.leftEye.scale.y = blinkScale;
+  mrPenguin.rightEye.scale.y = blinkScale;
 }
 
 function updateAvatarRolling(avatar) {
@@ -981,6 +1255,43 @@ function sampleInterpolatedPosition(playerId) {
   return lastSample;
 }
 
+function sampleInterpolatedPenguin() {
+  const samples = net.penguinSamples;
+  if (!samples || samples.length < 2) {
+    return samples?.[0] ?? null;
+  }
+
+  const renderAtMs = performance.now() - net.interpolationDelayMs;
+  if (renderAtMs <= samples[0].atMs) {
+    return samples[0];
+  }
+
+  const lastSample = samples[samples.length - 1];
+  if (renderAtMs >= lastSample.atMs) {
+    return lastSample;
+  }
+
+  for (let i = 1; i < samples.length; i += 1) {
+    const current = samples[i];
+    if (renderAtMs > current.atMs) {
+      continue;
+    }
+    const previous = samples[i - 1];
+    const spanMs = Math.max(1, current.atMs - previous.atMs);
+    const alpha = THREE.MathUtils.clamp((renderAtMs - previous.atMs) / spanMs, 0, 1);
+    const yawDelta = Math.atan2(Math.sin(current.yaw - previous.yaw), Math.cos(current.yaw - previous.yaw));
+    return {
+      x: THREE.MathUtils.lerp(previous.x, current.x, alpha),
+      y: THREE.MathUtils.lerp(previous.y, current.y, alpha),
+      z: THREE.MathUtils.lerp(previous.z, current.z, alpha),
+      yaw: previous.yaw + yawDelta * alpha,
+      state: alpha < 0.5 ? previous.state : current.state,
+    };
+  }
+
+  return lastSample;
+}
+
 function setHelpStatus(text, title = "Click to Play") {
   const nextText = text;
   const nextTitle = title;
@@ -1157,9 +1468,9 @@ function terrainHeight(x, z) {
   const t = THREE.MathUtils.clamp((distanceFromCenter - centerRadius) / transition, 0, 1);
   const roughness = smoothstep(t);
 
-  const mountains = fbm(x * 0.01, z * 0.01, 4, 2.0, 0.5) * (6.0 + roughness * 11.0);
-  const hills = fbm(x * 0.03, z * 0.03, 3, 2.1, 0.55) * (2.8 + roughness * 3.4);
-  const ripples = fbm(x * 0.085, z * 0.085, 2, 2.0, 0.5) * 0.9;
+  const mountains = fbm(x * 0.01, z * 0.01, 4, 2.0, 0.5) * (3.0 + roughness * 5.2);
+  const hills = fbm(x * 0.03, z * 0.03, 3, 2.1, 0.55) * (0.95 + roughness * 1.1);
+  const ripples = fbm(x * 0.085, z * 0.085, 2, 2.0, 0.5) * 0.08;
 
   return mountains + hills + ripples;
 }

@@ -1,9 +1,11 @@
 import { PlayerState } from "./player-state.js";
+import { PenguinState } from "./penguin-state.js";
 
 export class WorldState {
   constructor() {
     this.tick = 0;
     this.players = new Map();
+    this.penguin = PenguinState.createInitial();
     this.recentCollisions = [];
   }
 
@@ -15,6 +17,7 @@ export class WorldState {
   simulateTick(dtSeconds, config) {
     this.incrementTick();
     this.recentCollisions = [];
+    this.penguin.simulateTick(dtSeconds, config);
     const previousPositionsById = new Map();
     for (const player of this.players.values()) {
       previousPositionsById.set(player.playerId, {
@@ -52,6 +55,7 @@ export class WorldState {
     return {
       tick: this.tick,
       players: Array.from(this.players.values()),
+      penguin: this.penguin,
     };
   }
 

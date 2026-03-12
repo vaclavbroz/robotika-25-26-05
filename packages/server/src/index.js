@@ -40,6 +40,7 @@ const world = new WorldState();
 
 const socketsByPlayerId = new Map();
 const lastSentPlayerStateById = new Map();
+let lastSentPenguinState = "";
 
 const server = createServer((req, res) => {
   if (req.url === "/health") {
@@ -145,10 +146,12 @@ function broadcastReplicationUpdate() {
       }
       lastSentPlayerStateById.set(state.playerId, JSON.stringify(state));
     }
+    lastSentPenguinState = JSON.stringify(snapshot.penguin);
     broadcastJson({
       type: "snapshot",
       tick: snapshot.tick,
       players: snapshot.players,
+      penguin: snapshot.penguin,
     });
     return;
   }
@@ -163,7 +166,14 @@ function broadcastReplicationUpdate() {
     changedPlayers.push(player);
   }
 
-  if (changedPlayers.length === 0) {
+  const penguinState = world.penguin.toJSON();
+  const serializedPenguinState = JSON.stringify(penguinState);
+  const penguinChanged = serializedPenguinState !== lastSentPenguinState;
+  if (penguinChanged) {
+    lastSentPenguinState = serializedPenguinState;
+  }
+
+  if (changedPlayers.length === 0 && !penguinChanged) {
     return;
   }
 
@@ -171,6 +181,7 @@ function broadcastReplicationUpdate() {
     type: "delta",
     tick: world.tick,
     players: changedPlayers,
+    penguin: penguinState,
   });
 }
 
