@@ -1,4 +1,4 @@
 {
-  "appPort": 8000,
-  "wsPort": 8010
+  "appPort": 8005,
+  "wsPort": 8015
 }
