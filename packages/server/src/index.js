@@ -33,7 +33,7 @@ const SIMULATION_CONFIG = {
 };
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const PORT = Number(process.env.PORT || 8010);
-const HOST = process.env.HOST || "0.0.0.0";
+const REQUESTED_HOST = process.env.HOST || "0.0.0.0";
 const CLIENT_PORT = Number(process.env.CLIENT_PORT || 8000);
 const DEV_AUTO_RESTART = process.env.DEV_AUTO_RESTART === "1";
 const DEV_RESTART_NOTICE_MS = Number(process.env.DEV_RESTART_NOTICE_MS || 1400);
@@ -80,11 +80,7 @@ server.on("upgrade", (req, socket) => {
   initPlayerSession(connection);
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`[server] websocket gateway listening on ws://${HOST}:${PORT} (${TICK_HZ} Hz sim)`);
-  const clientHost = resolveClientHostForStartupUrl();
-  console.log(`[server] client url http://${clientHost}:${CLIENT_PORT}`);
-});
+startServer();
 
 const simulationTimer = setInterval(() => {
   world.simulateTick(SIM_DT_SECONDS, SIMULATION_CONFIG);
@@ -484,6 +480,10 @@ function resolveLanIpv4() {
 }
 
 function resolveClientHostForStartupUrl() {
+  if (process.env.PUBLIC_CLIENT_HOST) {
+    return process.env.PUBLIC_CLIENT_HOST;
+  }
+
   const fromFile = readExternalIpFromSetupFile();
   if (fromFile) {
     return fromFile;
@@ -491,6 +491,48 @@ function resolveClientHostForStartupUrl() {
 
   const lanIp = resolveLanIpv4();
   return lanIp || "127.0.0.1";
+}
+
+function startServer() {
+  const hostsToTry = REQUESTED_HOST === "0.0.0.0" ? [REQUESTED_HOST, "127.0.0.1"] : [REQUESTED_HOST];
+  listenOnHost(hostsToTry, 0);
+}
+
+function listenOnHost(hostsToTry, index) {
+  const host = hostsToTry[index];
+  if (!host) {
+    console.error(`[server] failed to listen on port ${PORT}`);
+    process.exit(1);
+  }
+
+  const onError = (error) => {
+    server.off("listening", onListening);
+
+    const canRetryOnLocalhost =
+      host === "0.0.0.0" &&
+      index + 1 < hostsToTry.length &&
+      (error.code === "EPERM" || error.code === "EACCES" || error.code === "EADDRNOTAVAIL");
+
+    if (canRetryOnLocalhost) {
+      console.warn(`[server] listen on ${host}:${PORT} failed (${error.code}), retrying on 127.0.0.1`);
+      listenOnHost(hostsToTry, index + 1);
+      return;
+    }
+
+    console.error(`[server] failed to listen on ${host}:${PORT}: ${error.message}`);
+    process.exit(1);
+  };
+
+  const onListening = () => {
+    server.off("error", onError);
+    console.log(`[server] websocket gateway listening on ws://${host}:${PORT} (${TICK_HZ} Hz sim)`);
+    const clientHost = resolveClientHostForStartupUrl();
+    console.log(`[server] client url http://${clientHost}:${CLIENT_PORT}`);
+  };
+
+  server.once("error", onError);
+  server.once("listening", onListening);
+  server.listen(PORT, host);
 }
 
 function readExternalIpFromSetupFile() {

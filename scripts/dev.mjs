@@ -12,8 +12,11 @@ const externalIp = readExternalIp([
   path.resolve(scriptDir, "../../.ip"),
   path.resolve(scriptDir, "../../.wsl_external_ip"),
 ]);
-const studentHost = externalIp || "localhost";
-const studentUrl = `http://${studentHost}:${appPort}/`;
+const clientBindHost = process.env.CLIENT_HOST || "0.0.0.0";
+const serverBindHost = process.env.HOST || "0.0.0.0";
+const publicHost =
+  process.env.DEV_PUBLIC_HOST || (clientBindHost === "0.0.0.0" ? externalIp || "localhost" : clientBindHost);
+const studentUrl = `http://${publicHost}:${appPort}/`;
 
 console.log("");
 console.log("===============================================");
@@ -26,7 +29,7 @@ const processes = [
   {
     name: "client",
     cmd: "npm",
-    args: ["--prefix", "packages/client", "run", "dev", "--", "--host", "--port", String(appPort)],
+    args: ["--prefix", "packages/client", "run", "dev", "--", "--host", clientBindHost, "--port", String(appPort)],
     env: {
       VITE_WS_PORT: String(wsPort),
       VITE_APP_PORT: String(appPort),
@@ -38,7 +41,9 @@ const processes = [
     args: ["--prefix", "packages/server", "run", "dev"],
     env: {
       PORT: String(wsPort),
+      HOST: serverBindHost,
       CLIENT_PORT: String(appPort),
+      PUBLIC_CLIENT_HOST: publicHost,
     },
   },
 ];
