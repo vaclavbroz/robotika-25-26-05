@@ -15,18 +15,28 @@ const INPUT_BUTTON_FORWARD = 1 << 1;
 const INPUT_BUTTON_BACKWARD = 1 << 2;
 const INPUT_BUTTON_LEFT = 1 << 3;
 const INPUT_BUTTON_RIGHT = 1 << 4;
+const INPUT_BUTTON_JETPACK = 1 << 5;
+const INPUT_BUTTON_PARACHUTE = 1 << 6;
 const SIMULATION_CONFIG = {
   gravity: 24.0,
   jumpSpeed: 8.0,
   jumpCooldownSeconds: 0.35,
+  deathDurationSeconds: 5.0,
+  jetpackAcceleration: 34.0,
+  jetpackMaxRiseSpeed: 9.5,
+  parachuteFallSpeed: 5.2,
   groundY: 0,
+  fatalFallMinHeight: 16.0,
+  fatalLandingSpeed: 18.0,
   maxAcceleration: 55.0,
   maxSpeed: 9.0,
   maxBumpSpeed: 13.0,
+  maxFallSpeed: 42.0,
   airControl: 0.35,
   friction: 16.0,
   airFriction: 2.0,
   worldHalfExtent: 248.0,
+  respawnPosition: { x: 0, y: 0, z: 0 },
   playerCollisionRadius: 0.75,
   playerCollisionRestitution: 0.93,
   playerCollisionIterations: 3,
@@ -45,6 +55,7 @@ const world = new WorldState();
 const socketsByPlayerId = new Map();
 const lastSentPlayerStateById = new Map();
 let lastSentPenguinState = "";
+let lastSentBlocksState = "";
 
 const server = createServer((req, res) => {
   if (req.url === "/health") {
@@ -125,6 +136,7 @@ function shutdown(exitCode) {
     socketsByPlayerId.clear();
     lastSentPlayerStateById.clear();
     lastSentPenguinState = "";
+    lastSentBlocksState = "";
 
     server.close(() => {
       process.exit(exitCode);
@@ -194,10 +206,12 @@ function broadcastReplicationUpdate() {
       lastSentPlayerStateById.set(state.playerId, JSON.stringify(state));
     }
     lastSentPenguinState = JSON.stringify(snapshot.penguin);
+    lastSentBlocksState = JSON.stringify(snapshot.blocks);
     broadcastJson({
       type: "snapshot",
       tick: snapshot.tick,
       players: snapshot.players,
+      blocks: snapshot.blocks,
       penguin: snapshot.penguin,
     });
     return;
@@ -220,7 +234,14 @@ function broadcastReplicationUpdate() {
     lastSentPenguinState = serializedPenguinState;
   }
 
-  if (changedPlayers.length === 0 && !penguinChanged) {
+  const blocksState = world.serializeBlocks();
+  const serializedBlocksState = JSON.stringify(blocksState);
+  const blocksChanged = serializedBlocksState !== lastSentBlocksState;
+  if (blocksChanged) {
+    lastSentBlocksState = serializedBlocksState;
+  }
+
+  if (changedPlayers.length === 0 && !penguinChanged && !blocksChanged) {
     return;
   }
 
@@ -228,6 +249,7 @@ function broadcastReplicationUpdate() {
     type: "delta",
     tick: world.tick,
     players: changedPlayers,
+    blocks: blocksChanged ? blocksState : undefined,
     penguin: penguinState,
   });
 }
@@ -352,6 +374,16 @@ function onFrame(connection, opcode, payload) {
 
     if (message.action === "angerPenguin") {
       world.angerPenguin(connection.playerId);
+      return;
+    }
+
+    if (message.action === "placeBlock") {
+      world.placeBlock(connection.playerId, message.x, message.y, message.z);
+      return;
+    }
+
+    if (message.action === "destroyBlock") {
+      world.destroyBlock(connection.playerId, message.x, message.y, message.z);
     }
   }
 }
@@ -373,6 +405,8 @@ function parseInputMessage(message) {
     yaw: typeof message.yaw === "number" ? message.yaw : 0,
     pitch: typeof message.pitch === "number" ? message.pitch : 0,
     jumpRequested: (buttonsBitmask & INPUT_BUTTON_JUMP) !== 0,
+    jetpackActive: (buttonsBitmask & INPUT_BUTTON_JETPACK) !== 0,
+    parachuteActive: (buttonsBitmask & INPUT_BUTTON_PARACHUTE) !== 0,
   };
 }
 

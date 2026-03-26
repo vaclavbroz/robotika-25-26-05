@@ -79,8 +79,9 @@ export class PenguinState {
         this.state = "idle";
       } else {
         const dx = target.position.x - this.position.x;
+        const dy = target.position.y - this.position.y;
         const dz = target.position.z - this.position.z;
-        const distance = Math.hypot(dx, dz);
+        const distance = Math.hypot(dx, dy, dz);
         this.targetYaw = Math.atan2(dx, dz);
         this.yaw = rotateTowards(this.yaw, this.targetYaw, PENGUIN_CHASE_TURN_SPEED * dtSeconds);
         this.state = "chase";

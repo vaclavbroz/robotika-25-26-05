@@ -34,6 +34,92 @@ canvas {
   text-shadow: 0 0 8px rgba(255, 255, 255, 0.6);
 }
 
+#death-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  pointer-events: none;
+  z-index: 16;
+  background:
+    radial-gradient(circle at center, rgba(255, 70, 70, 0.26) 0%, rgba(120, 0, 0, 0.7) 58%, rgba(45, 0, 0, 0.92) 100%);
+}
+
+#death-overlay[hidden] {
+  display: none;
+}
+
+#death-text {
+  color: #ffe4e4;
+  font-size: clamp(54px, 12vw, 170px);
+  font-weight: 900;
+  line-height: 0.9;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  text-align: center;
+  text-shadow:
+    0 0 14px rgba(255, 255, 255, 0.35),
+    0 0 42px rgba(255, 40, 40, 0.82),
+    0 0 88px rgba(90, 0, 0, 0.95);
+  animation: death-pulse 1.1s ease-in-out infinite alternate;
+}
+
+@keyframes death-pulse {
+  from {
+    opacity: 0.82;
+    transform: scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: scale(1.02);
+  }
+}
+
+#threat-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  pointer-events: none;
+  z-index: 15;
+  background: rgba(140, 0, 0, 0.12);
+}
+
+#threat-overlay[hidden] {
+  display: none;
+}
+
+#threat-text {
+  max-width: min(92vw, 1200px);
+  color: #ff2b2b;
+  font-size: clamp(64px, 13vw, 168px);
+  font-weight: 900;
+  line-height: 0.95;
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  text-shadow:
+    0 0 18px rgba(255, 0, 0, 0.8),
+    0 0 54px rgba(120, 0, 0, 0.9),
+    0 0 3px rgba(255, 255, 255, 0.5);
+  animation: threat-pulse 0.72s ease-in-out infinite alternate;
+}
+
+@keyframes threat-pulse {
+  from {
+    opacity: 0.72;
+    transform: scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+}
+
 #dev-overlay {
   position: absolute;
   inset: 0;

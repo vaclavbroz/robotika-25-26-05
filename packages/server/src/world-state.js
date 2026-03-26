@@ -1,5 +1,17 @@
 import { PlayerState } from "./player-state.js";
 import { PenguinState } from "./penguin-state.js";
+import {
+  BLOCK_SIZE,
+  BUILD_INTERACT_DISTANCE,
+  BUILD_PLATFORMS,
+  HALF_BLOCK_SIZE,
+  getBlockTopY,
+  getPlatformBaseBlockY,
+  getPlatformBounds,
+  getPlatformForXZ,
+  isValidBlockCoordinate,
+  makeBlockKey,
+} from "../../shared/src/building-config.js";
 
 const TEMPLE_COLLIDERS = [
   { minX: -10.9, maxX: -9.2, minZ: -7.0, maxZ: 7.0 },
@@ -22,6 +34,8 @@ export class WorldState {
   constructor() {
     this.tick = 0;
     this.players = new Map();
+    this.blocks = new Map();
+    this.blocksRevision = 0;
     this.penguin = PenguinState.createInitial();
     this.recentCollisions = [];
   }
@@ -46,11 +60,13 @@ export class WorldState {
     this.resolvePlayerCollisions(config, previousPositionsById);
     this.resolveTempleCollisions(config);
     this.resolveTempleFloors(config);
+    this.resolveBuildStructureCollisions(config);
+    this.resolveBuildStructureFloors(config);
     const penguinEvent = this.penguin.simulateTick(dtSeconds, config, this.players);
     this.resolveTempleCollisionForBody(this.penguin, PENGUIN_COLLISION_RADIUS);
     this.resolveTempleFloorForBody(this.penguin);
     if (penguinEvent?.type === "killedPlayer" && typeof penguinEvent.playerId === "string") {
-      this.killPlayer(penguinEvent.playerId);
+      this.killPlayer(penguinEvent.playerId, config);
       this.penguin.onTargetKilled();
     }
     return this.tick;
@@ -81,8 +97,13 @@ export class WorldState {
     return {
       tick: this.tick,
       players: Array.from(this.players.values()),
+      blocks: this.serializeBlocks(),
       penguin: this.penguin,
     };
+  }
+
+  serializeBlocks() {
+    return Array.from(this.blocks.values());
   }
 
   togglePenguinPickup(playerId) {
@@ -95,17 +116,87 @@ export class WorldState {
     return this.penguin.angerByPlayer(player);
   }
 
-  killPlayer(playerId) {
+  placeBlock(playerId, x, y, z) {
+    if (!isValidBlockCoordinate(x, y, z)) {
+      return false;
+    }
+
+    const player = this.players.get(playerId);
+    if (!player || player.dead) {
+      return false;
+    }
+
+    const key = makeBlockKey(x, y, z);
+    if (this.blocks.has(key)) {
+      return false;
+    }
+
+    const platform = getPlatformForXZ(x, z, HALF_BLOCK_SIZE);
+    if (!platform) {
+      return false;
+    }
+
+    const baseY = getPlatformBaseBlockY(platform);
+    if (y < baseY) {
+      return false;
+    }
+
+    const alignedToGrid = Math.abs((y - baseY) % BLOCK_SIZE) < 1e-8;
+    if (!alignedToGrid) {
+      return false;
+    }
+
+    const hasSupport =
+      y === baseY || this.blocks.has(makeBlockKey(x - 1, y, z)) || this.blocks.has(makeBlockKey(x + 1, y, z)) ||
+      this.blocks.has(makeBlockKey(x, y, z - 1)) || this.blocks.has(makeBlockKey(x, y, z + 1)) ||
+      this.blocks.has(makeBlockKey(x, y - BLOCK_SIZE, z)) || this.blocks.has(makeBlockKey(x, y + BLOCK_SIZE, z));
+    if (!hasSupport) {
+      return false;
+    }
+
+    if (!isWithinInteractDistance(player, x, y, z, BUILD_INTERACT_DISTANCE)) {
+      return false;
+    }
+
+    this.blocks.set(key, { x, y, z });
+    this.blocksRevision += 1;
+    return true;
+  }
+
+  destroyBlock(playerId, x, y, z) {
+    if (!isValidBlockCoordinate(x, y, z)) {
+      return false;
+    }
+
+    const player = this.players.get(playerId);
+    if (!player || player.dead) {
+      return false;
+    }
+
+    const key = makeBlockKey(x, y, z);
+    if (!this.blocks.has(key)) {
+      return false;
+    }
+
+    if (!isWithinInteractDistance(player, x, y, z, BUILD_INTERACT_DISTANCE)) {
+      return false;
+    }
+
+    this.blocks.delete(key);
+    this.blocksRevision += 1;
+    return true;
+  }
+
+  killPlayer(playerId, config) {
     const player = this.players.get(playerId);
     if (!player) {
       return false;
     }
-    player.respawn({ x: 0, y: 0, z: 0 });
-    return true;
+    return player.kill(config);
   }
 
   resolvePlayerCollisions(config, previousPositionsById = new Map()) {
-    const players = Array.from(this.players.values());
+    const players = Array.from(this.players.values()).filter((player) => !player.dead);
     if (players.length < 2) {
       return;
     }
@@ -227,16 +318,68 @@ export class WorldState {
     const radius = config.playerCollisionRadius ?? 0.75;
 
     for (const player of this.players.values()) {
+      if (player.dead) {
+        continue;
+      }
       this.resolveTempleCollisionForBody(player, radius);
       player.enforceWorldBounds(config);
-      enforceGroundContact(player, config);
+      if (enforceGroundContact(player, config)) {
+        this.killPlayer(player.playerId, config);
+      }
     }
   }
 
   resolveTempleFloors(config) {
     for (const player of this.players.values()) {
-      this.resolveTempleFloorForBody(player);
+      if (player.dead) {
+        continue;
+      }
+      if (this.resolveTempleFloorForPlayer(player, config)) {
+        this.killPlayer(player.playerId, config);
+      }
     }
+  }
+
+  resolveBuildStructureCollisions(config) {
+    const radius = config.playerCollisionRadius ?? 0.75;
+
+    for (const player of this.players.values()) {
+      if (player.dead) {
+        continue;
+      }
+
+      for (const block of this.blocks.values()) {
+        resolveHorizontalBoxCollisionForBody(player, getBlockBounds(block), radius);
+      }
+
+      player.enforceWorldBounds(config);
+    }
+  }
+
+  resolveBuildStructureFloors(config) {
+    for (const player of this.players.values()) {
+      if (player.dead) {
+        continue;
+      }
+
+      const floorY = getBuildStructureFloorHeight(player.position.x, player.position.z, player.position.y, this.blocks);
+      if (floorY === null) {
+        continue;
+      }
+
+      if (player.position.y <= floorY && player.resolveGroundContact(floorY, config)) {
+        this.killPlayer(player.playerId, config);
+      }
+    }
+  }
+
+  resolveTempleFloorForPlayer(player, config) {
+    const floorY = getTempleFloorHeight(player.position.x, player.position.z);
+    if (floorY === null || player.position.y > floorY) {
+      return false;
+    }
+
+    return player.resolveGroundContact(floorY, config);
   }
 
   resolveTempleCollisionForBody(body, radius) {
@@ -336,15 +479,109 @@ function getTempleFloorHeight(x, z) {
   return floorY;
 }
 
-function enforceGroundContact(player, config) {
-  if (player.position.y <= config.groundY) {
-    player.position.y = config.groundY;
-    if (player.velocity.y < 0) {
-      player.velocity.y = 0;
+function getBuildStructureFloorHeight(x, z, currentY, blocksByKey) {
+  let floorY = null;
+
+  for (const platform of BUILD_PLATFORMS) {
+    const bounds = getPlatformBounds(platform);
+    if (x < bounds.minX || x > bounds.maxX || z < bounds.minZ || z > bounds.maxZ) {
+      continue;
     }
-    player.onGround = true;
+    if (currentY <= platform.topY) {
+      floorY = floorY === null ? platform.topY : Math.max(floorY, platform.topY);
+    }
+  }
+
+  for (const block of blocksByKey.values()) {
+    const bounds = getBlockBounds(block);
+    if (x < bounds.minX || x > bounds.maxX || z < bounds.minZ || z > bounds.maxZ) {
+      continue;
+    }
+    const topY = getBlockTopY(block.y);
+    if (currentY <= topY) {
+      floorY = floorY === null ? topY : Math.max(floorY, topY);
+    }
+  }
+
+  return floorY;
+}
+
+function getBlockBounds(block) {
+  return {
+    minX: block.x - HALF_BLOCK_SIZE,
+    maxX: block.x + HALF_BLOCK_SIZE,
+    minZ: block.z - HALF_BLOCK_SIZE,
+    maxZ: block.z + HALF_BLOCK_SIZE,
+    minY: block.y - HALF_BLOCK_SIZE,
+    topY: getBlockTopY(block.y),
+  };
+}
+
+function resolveHorizontalBoxCollisionForBody(body, bounds, radius) {
+  if (body.position.y >= bounds.topY - 1e-6 || body.position.y + 1e-6 < bounds.minY) {
     return;
   }
 
+  const nearestX = clamp(body.position.x, bounds.minX, bounds.maxX);
+  const nearestZ = clamp(body.position.z, bounds.minZ, bounds.maxZ);
+  const dx = body.position.x - nearestX;
+  const dz = body.position.z - nearestZ;
+  const distanceSq = dx * dx + dz * dz;
+
+  if (distanceSq >= radius * radius) {
+    return;
+  }
+
+  const epsilon = 1e-6;
+  if (distanceSq > epsilon) {
+    const distance = Math.sqrt(distanceSq);
+    const push = radius - distance;
+    body.position.x += (dx / distance) * push;
+    body.position.z += (dz / distance) * push;
+  } else {
+    const left = Math.abs(body.position.x - bounds.minX);
+    const right = Math.abs(bounds.maxX - body.position.x);
+    const back = Math.abs(body.position.z - bounds.minZ);
+    const front = Math.abs(bounds.maxZ - body.position.z);
+    const smallest = Math.min(left, right, back, front);
+
+    if (smallest === left) {
+      body.position.x = bounds.minX - radius;
+      if (body.velocity?.x > 0) body.velocity.x = 0;
+    } else if (smallest === right) {
+      body.position.x = bounds.maxX + radius;
+      if (body.velocity?.x < 0) body.velocity.x = 0;
+    } else if (smallest === back) {
+      body.position.z = bounds.minZ - radius;
+      if (body.velocity?.z > 0) body.velocity.z = 0;
+    } else {
+      body.position.z = bounds.maxZ + radius;
+      if (body.velocity?.z < 0) body.velocity.z = 0;
+    }
+    return;
+  }
+
+  if (Math.abs(dx) > Math.abs(dz)) {
+    if (body.velocity && Math.sign(dx) === Math.sign(body.velocity.x) && Math.abs(body.velocity.x) > 0) {
+      body.velocity.x = 0;
+    }
+  } else if (body.velocity && Math.sign(dz) === Math.sign(body.velocity.z) && Math.abs(body.velocity.z) > 0) {
+    body.velocity.z = 0;
+  }
+}
+
+function isWithinInteractDistance(player, x, y, z, maxDistance) {
+  const dx = x - player.position.x;
+  const dy = y - player.position.y;
+  const dz = z - player.position.z;
+  return Math.hypot(dx, dy, dz) <= maxDistance;
+}
+
+function enforceGroundContact(player, config) {
+  if (player.position.y <= config.groundY) {
+    return player.resolveGroundContact(config.groundY, config);
+  }
+
   player.onGround = false;
+  return false;
 }

@@ -9,6 +9,12 @@
   <body>
     <div id="hud">
       <div id="crosshair">+</div>
+      <div id="death-overlay" hidden>
+        <div id="death-text">You Died</div>
+      </div>
+      <div id="threat-overlay" hidden>
+        <div id="threat-text">Mr Penguin want to kill you!</div>
+      </div>
       <div id="dev-overlay" hidden>
         <div id="dev-overlay-panel">
           <h2 id="dev-overlay-title">Updating</h2>
@@ -36,7 +42,7 @@
             </div>
           </div>
         </div>
-        <p id="help-text">WASD to move, SPACE to jump, mouse to look around.</p>
+        <p id="help-text">WASD to move, SPACE to jump, SHIFT + SPACE to use jetpack, CTRL to open parachute while falling, left click breaks blocks, right click places blocks on build platforms.</p>
       </div>
     </div>
     <script type="module" src="/src/main.js"></script>

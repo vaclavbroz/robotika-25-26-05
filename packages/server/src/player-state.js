@@ -7,6 +7,11 @@ export class PlayerState {
     name,
     jumpRequested,
     jumpCooldownRemaining,
+    jetpackActive,
+    parachuteActive,
+    maxAirborneY,
+    dead,
+    deadTimerRemaining,
     moveX,
     moveZ,
     yaw,
@@ -20,6 +25,11 @@ export class PlayerState {
     this.name = name;
     this.jumpRequested = jumpRequested;
     this.jumpCooldownRemaining = jumpCooldownRemaining;
+    this.jetpackActive = jetpackActive;
+    this.parachuteActive = parachuteActive;
+    this.maxAirborneY = maxAirborneY;
+    this.dead = dead;
+    this.deadTimerRemaining = deadTimerRemaining;
     this.moveX = moveX;
     this.moveZ = moveZ;
     this.yaw = yaw;
@@ -39,6 +49,11 @@ export class PlayerState {
       name: undefined,
       jumpRequested: false,
       jumpCooldownRemaining: 0,
+      jetpackActive: false,
+      parachuteActive: false,
+      maxAirborneY: 0,
+      dead: false,
+      deadTimerRemaining: 0,
       moveX: 0,
       moveZ: 0,
       yaw: 0,
@@ -72,6 +87,10 @@ export class PlayerState {
   }
 
   applyInput(input) {
+    if (this.dead) {
+      return;
+    }
+
     this.yaw = normalizeAngle(input.yaw);
     this.pitch = clamp(input.pitch, -Math.PI / 2, Math.PI / 2);
     const localX = clamp(input.moveX, -1, 1);
@@ -82,6 +101,8 @@ export class PlayerState {
 
     this.moveX = normalized.x * cosYaw + normalized.z * sinYaw;
     this.moveZ = normalized.x * sinYaw - normalized.z * cosYaw;
+    this.jetpackActive = Boolean(input.jetpackActive);
+    this.parachuteActive = Boolean(input.parachuteActive);
 
     if (input.jumpRequested) {
       this.requestJump();
@@ -89,6 +110,26 @@ export class PlayerState {
   }
 
   simulateTick(dtSeconds, config) {
+    if (this.dead) {
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.jumpRequested = false;
+      this.jetpackActive = false;
+      this.parachuteActive = false;
+      this.velocity.x = 0;
+      this.velocity.y = 0;
+      this.velocity.z = 0;
+      this.deadTimerRemaining = Math.max(0, this.deadTimerRemaining - dtSeconds);
+      if (this.deadTimerRemaining <= 0) {
+        this.respawn(config.respawnPosition ?? { x: 0, y: 0, z: 0 });
+      }
+      return;
+    }
+
+    if (this.onGround) {
+      this.maxAirborneY = this.position.y;
+    }
+
     const control = this.onGround ? 1 : config.airControl;
     const accelStep = config.maxAcceleration * control * dtSeconds;
 
@@ -110,18 +151,21 @@ export class PlayerState {
     }
     this.jumpRequested = false;
 
+    if (this.jetpackActive && !this.onGround) {
+      this.velocity.y += config.jetpackAcceleration * dtSeconds;
+      this.velocity.y = Math.min(this.velocity.y, config.jetpackMaxRiseSpeed);
+    }
+
     this.velocity.y -= config.gravity * dtSeconds;
+    if (this.parachuteActive && !this.onGround && this.velocity.y < 0) {
+      this.velocity.y = Math.max(this.velocity.y, -config.parachuteFallSpeed);
+    }
+    this.velocity.y = Math.max(this.velocity.y, -config.maxFallSpeed);
     this.position.x += this.velocity.x * dtSeconds;
     this.position.y += this.velocity.y * dtSeconds;
     this.position.z += this.velocity.z * dtSeconds;
-
-    if (this.position.y <= config.groundY) {
-      this.position.y = config.groundY;
-      this.velocity.y = 0;
-      this.onGround = true;
-    } else {
-      this.onGround = false;
-    }
+    this.maxAirborneY = Math.max(this.maxAirborneY, this.position.y);
+    this.onGround = false;
 
     this.enforceWorldBounds(config);
   }
@@ -151,7 +195,49 @@ export class PlayerState {
     this.moveZ = 0;
     this.jumpRequested = false;
     this.jumpCooldownRemaining = 0;
+    this.jetpackActive = false;
+    this.parachuteActive = false;
+    this.maxAirborneY = this.position.y;
+    this.dead = false;
+    this.deadTimerRemaining = 0;
     this.onGround = true;
+  }
+
+  kill(config) {
+    if (this.dead) {
+      return false;
+    }
+
+    this.velocity.x = 0;
+    this.velocity.y = 0;
+    this.velocity.z = 0;
+    this.moveX = 0;
+    this.moveZ = 0;
+    this.jumpRequested = false;
+    this.jumpCooldownRemaining = 0;
+    this.jetpackActive = false;
+    this.parachuteActive = false;
+    this.onGround = true;
+    this.dead = true;
+    this.deadTimerRemaining = config.deathDurationSeconds;
+    return true;
+  }
+
+  resolveGroundContact(surfaceY, config) {
+    const impactSpeed = this.velocity.y < 0 ? -this.velocity.y : 0;
+    const fallDistance = this.maxAirborneY - surfaceY;
+
+    this.position.y = surfaceY;
+    if (this.velocity.y < 0) {
+      this.velocity.y = 0;
+    }
+    this.onGround = true;
+    this.maxAirborneY = surfaceY;
+
+    return (
+      fallDistance >= config.fatalFallMinHeight &&
+      impactSpeed >= config.fatalLandingSpeed
+    );
   }
 
   toJSON() {
@@ -160,6 +246,10 @@ export class PlayerState {
       position: this.position,
       velocity: this.velocity,
       onGround: this.onGround,
+      jetpackActive: this.jetpackActive,
+      parachuteActive: this.parachuteActive,
+      dead: this.dead,
+      deadTimerRemaining: this.deadTimerRemaining,
       name: this.name,
       yaw: this.yaw,
       pitch: this.pitch,

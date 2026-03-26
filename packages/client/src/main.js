@@ -1,4 +1,14 @@
 import * as THREE from "three";
+import {
+  BLOCK_SIZE,
+  BUILD_PLATFORMS,
+  HALF_BLOCK_SIZE,
+  PLATFORM_THICKNESS,
+  getPlatformBaseBlockY,
+  getPlatformBounds,
+  getPlatformForXZ,
+  makeBlockKey,
+} from "../../shared/src/building-config.js";
 
 const WORLD_SIZE = 500;
 const TERRAIN_SEGMENTS = 220;
@@ -26,6 +36,8 @@ const INPUT_BUTTON_FORWARD = 1 << 1;
 const INPUT_BUTTON_BACKWARD = 1 << 2;
 const INPUT_BUTTON_LEFT = 1 << 3;
 const INPUT_BUTTON_RIGHT = 1 << 4;
+const INPUT_BUTTON_JETPACK = 1 << 5;
+const INPUT_BUTTON_PARACHUTE = 1 << 6;
 const PENGUIN_PICKUP_DISTANCE = 3.1;
 const PENGUIN_HELD_OFFSET_FORWARD = 1.15;
 const PENGUIN_HELD_OFFSET_UP = 0.46;
@@ -98,6 +110,7 @@ const terrain = new THREE.Mesh(terrainGeometry, terrainMaterial);
 terrain.receiveShadow = true;
 scene.add(terrain);
 
+const buildScene = createBuildScene();
 createSpawnTemple();
 
 const mrPenguin = createMrPenguin();
@@ -116,6 +129,9 @@ const keys = {
   backward: false,
   left: false,
   right: false,
+  shift: false,
+  jump: false,
+  parachute: false,
 };
 
 const player = {
@@ -144,6 +160,7 @@ const net = {
   playersById: new Map(),
   samplesByPlayerId: new Map(),
   playerAvatarsById: new Map(),
+  blocksByKey: new Map(),
   penguinState: null,
   penguinSamples: [],
   latestServerTick: 0,
@@ -177,6 +194,8 @@ let hasEverCapturedPointer = false;
 const help = document.getElementById("help");
 const helpTitle = document.getElementById("help-title");
 const helpText = document.getElementById("help-text");
+const deathOverlay = document.getElementById("death-overlay");
+const threatOverlay = document.getElementById("threat-overlay");
 const devOverlay = document.getElementById("dev-overlay");
 const devOverlayTitle = document.getElementById("dev-overlay-title");
 const devOverlayText = document.getElementById("dev-overlay-text");
@@ -202,7 +221,16 @@ const onKey = (pressed) => (event) => {
       keys.right = pressed;
       break;
     case "Space":
+      keys.jump = pressed;
       if (pressed) net.jumpQueued = true;
+      break;
+    case "ShiftLeft":
+    case "ShiftRight":
+      keys.shift = pressed;
+      break;
+    case "ControlLeft":
+    case "ControlRight":
+      keys.parachute = pressed;
       break;
     case "KeyL":
       if (pressed) togglePointerLock();
@@ -283,6 +311,11 @@ document.addEventListener("pointerlockchange", () => {
 });
 
 document.addEventListener("mousemove", (event) => {
+  if (isLocalPlayerDead()) {
+    dragLookActive = false;
+    return;
+  }
+
   const pointerLocked = document.pointerLockElement === renderer.domElement;
   if (!pointerLocked && !dragLookActive) return;
 
@@ -293,14 +326,28 @@ document.addEventListener("mousemove", (event) => {
 });
 
 renderer.domElement.addEventListener("mousedown", (event) => {
+  if (isLocalPlayerDead()) {
+    dragLookActive = false;
+    return;
+  }
+
+  const pointerLocked = document.pointerLockElement === renderer.domElement;
   if (event.button === 0 && document.pointerLockElement !== renderer.domElement) {
     dragLookActive = true;
     return;
   }
 
+  if (event.button === 0 && pointerLocked) {
+    tryDestroyBuildBlock(event);
+    return;
+  }
+
   if (event.button === 2) {
     event.preventDefault();
-    tryAngerPenguinFromPointer(event);
+    if (tryAngerPenguinFromPointer(event)) {
+      return;
+    }
+    tryPlaceBuildBlock(event);
   }
 });
 
@@ -317,6 +364,9 @@ window.addEventListener("blur", () => {
   keys.backward = false;
   keys.left = false;
   keys.right = false;
+  keys.shift = false;
+  keys.jump = false;
+  keys.parachute = false;
   dragLookActive = false;
   net.jumpQueued = false;
 });
@@ -335,6 +385,8 @@ function animate() {
   updateMrPenguin(dt);
   updatePenguinExplosionFx(dt);
   updateNetDebug();
+  updateDeathOverlay();
+  updateThreatOverlay();
 
   lookDirection.set(
     Math.sin(player.courseYaw) * Math.cos(player.pitch),
@@ -399,9 +451,13 @@ function connectToServer() {
     net.playerId = null;
     net.playersById.clear();
     net.samplesByPlayerId.clear();
+    net.blocksByKey.clear();
+    clearRenderedBlocks();
     net.penguinState = null;
     net.penguinSamples = [];
     mrPenguin.root.visible = false;
+    updateDeathOverlay();
+    updateThreatOverlay();
     for (const playerId of net.playerAvatarsById.keys()) {
       removePlayerAvatar(playerId);
     }
@@ -447,6 +503,7 @@ function onServerMessage(message) {
 
     const snapshotPlayers = Array.isArray(message.snapshot?.players) ? message.snapshot.players : [];
     applyServerPlayerStates(snapshotPlayers, message.snapshot?.tick, { replaceAll: true });
+    applyServerBlocks(message.snapshot?.blocks, { replaceAll: true });
     applyServerPenguinState(message.snapshot?.penguin, message.snapshot?.tick, { replaceAll: true });
     return;
   }
@@ -468,6 +525,7 @@ function onServerMessage(message) {
   if (message.type === "snapshot") {
     const nextPlayers = Array.isArray(message.players) ? message.players : [];
     applyServerPlayerStates(nextPlayers, message.tick, { replaceAll: true });
+    applyServerBlocks(message.blocks, { replaceAll: true });
     applyServerPenguinState(message.penguin, message.tick, { replaceAll: true });
     return;
   }
@@ -475,6 +533,7 @@ function onServerMessage(message) {
   if (message.type === "delta") {
     const nextPlayers = Array.isArray(message.players) ? message.players : [];
     applyServerPlayerStates(nextPlayers, message.tick);
+    applyServerBlocks(message.blocks);
     applyServerPenguinState(message.penguin, message.tick);
     return;
   }
@@ -482,6 +541,7 @@ function onServerMessage(message) {
   if (message.type === "state") {
     const nextPlayers = Array.isArray(message.players) ? message.players : [];
     applyServerPlayerStates(nextPlayers, message.tick);
+    applyServerBlocks(message.blocks);
     applyServerPenguinState(message.penguin, message.tick);
     return;
   }
@@ -535,6 +595,35 @@ function applyServerPlayerStates(playerStates, tick, options = {}) {
   net.recvStates += 1;
 }
 
+function applyServerBlocks(blocks, options = {}) {
+  if (!Array.isArray(blocks)) {
+    if (options.replaceAll === true) {
+      net.blocksByKey.clear();
+      clearRenderedBlocks();
+    }
+    return;
+  }
+
+  const nextBlocksByKey = new Map();
+  for (const block of blocks) {
+    if (!block || typeof block !== "object") {
+      continue;
+    }
+
+    const x = Number(block.x);
+    const y = Number(block.y);
+    const z = Number(block.z);
+    if (![x, y, z].every(Number.isInteger)) {
+      continue;
+    }
+
+    nextBlocksByKey.set(makeBlockKey(x, y, z), { x, y, z });
+  }
+
+  net.blocksByKey = nextBlocksByKey;
+  syncRenderedBlocks();
+}
+
 function pushSample(playerId, state, tick, nowMs) {
   const position = state?.position;
   if (!position) {
@@ -573,6 +662,7 @@ function applyServerPenguinState(state, tick, options = {}) {
       net.penguinState = null;
       net.penguinSamples = [];
       mrPenguin.root.visible = false;
+      updateThreatOverlay();
     }
     return;
   }
@@ -580,6 +670,7 @@ function applyServerPenguinState(state, tick, options = {}) {
   net.penguinState = state;
   pushPenguinSample(state, tick, performance.now());
   mrPenguin.root.visible = true;
+  updateThreatOverlay();
 }
 
 function pushPenguinSample(state, tick, nowMs) {
@@ -652,6 +743,8 @@ function buildButtonsBitmask() {
   if (keys.backward) mask |= INPUT_BUTTON_BACKWARD;
   if (keys.left) mask |= INPUT_BUTTON_LEFT;
   if (keys.right) mask |= INPUT_BUTTON_RIGHT;
+  if (keys.shift && keys.jump) mask |= INPUT_BUTTON_JETPACK;
+  if (keys.parachute) mask |= INPUT_BUTTON_PARACHUTE;
   return mask;
 }
 
@@ -690,27 +783,19 @@ function tryTogglePenguinPickup() {
 
 function tryAngerPenguinFromPointer(event) {
   if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN) {
-    return;
+    return false;
   }
 
   if (!mrPenguin.clickTargets || mrPenguin.clickTargets.length === 0) {
-    return;
+    return false;
   }
 
-  const pointerLocked = document.pointerLockElement === renderer.domElement;
-  if (pointerLocked) {
-    pointerNdc.set(0, 0);
-  } else {
-    const rect = renderer.domElement.getBoundingClientRect();
-    const nx = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
-    pointerNdc.set(nx, ny);
-  }
-
+  setPointerNdcFromEvent(event);
   raycaster.setFromCamera(pointerNdc, camera);
+  raycaster.far = 120;
   const hits = raycaster.intersectObjects(mrPenguin.clickTargets, false);
   if (hits.length === 0) {
-    return;
+    return false;
   }
 
   net.socket.send(
@@ -719,6 +804,125 @@ function tryAngerPenguinFromPointer(event) {
       action: "angerPenguin",
     }),
   );
+  return true;
+}
+
+function tryPlaceBuildBlock(event) {
+  if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+
+  const target = getBuildInteractionTarget(event);
+  if (!target) {
+    return false;
+  }
+
+  const placement = getBlockPlacementFromTarget(target);
+  if (!placement) {
+    return false;
+  }
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "placeBlock",
+      x: placement.x,
+      y: placement.y,
+      z: placement.z,
+    }),
+  );
+  return true;
+}
+
+function tryDestroyBuildBlock(event) {
+  if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+
+  const target = getBuildInteractionTarget(event);
+  if (!target || target.kind !== "block") {
+    return false;
+  }
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "destroyBlock",
+      x: target.block.x,
+      y: target.block.y,
+      z: target.block.z,
+    }),
+  );
+  return true;
+}
+
+function setPointerNdcFromEvent(event) {
+  const pointerLocked = document.pointerLockElement === renderer.domElement;
+  if (pointerLocked) {
+    pointerNdc.set(0, 0);
+    return;
+  }
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  const nx = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  const ny = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+  pointerNdc.set(nx, ny);
+}
+
+function getBuildInteractionTarget(event) {
+  setPointerNdcFromEvent(event);
+  raycaster.setFromCamera(pointerNdc, camera);
+  raycaster.far = 10;
+
+  const hits = raycaster.intersectObjects(buildScene.interactTargets, false);
+  for (const hit of hits) {
+    const kind = hit.object.userData.buildKind;
+    if (kind === "block" && hit.object.userData.block) {
+      return { kind, block: hit.object.userData.block, face: hit.face?.normal?.clone() ?? null };
+    }
+    if (kind === "platform" && hit.object.userData.platform) {
+      return { kind, platform: hit.object.userData.platform, point: hit.point.clone(), face: hit.face?.normal?.clone() ?? null };
+    }
+  }
+
+  return null;
+}
+
+function getBlockPlacementFromTarget(target) {
+  if (target.kind === "block") {
+    const normal = target.face;
+    if (!normal) {
+      return null;
+    }
+
+    return {
+      x: target.block.x + Math.round(normal.x),
+      y: target.block.y + Math.round(normal.y),
+      z: target.block.z + Math.round(normal.z),
+    };
+  }
+
+  if (target.kind === "platform") {
+    const platform = target.platform;
+    if (!target.face || target.face.y < 0.5) {
+      return null;
+    }
+
+    const point = target.point;
+    const x = Math.round(point.x);
+    const z = Math.round(point.z);
+    if (!getPlatformForXZ(x, z, HALF_BLOCK_SIZE)) {
+      return null;
+    }
+
+    return {
+      x,
+      y: getPlatformBaseBlockY(platform),
+      z,
+    };
+  }
+
+  return null;
 }
 
 function cycleCameraMode() {
@@ -790,6 +994,7 @@ function syncRenderedPlayersFromServer() {
       0,
       "YXZ",
     );
+    updateAvatarEquipment(avatar, state);
     applyAvatarAppearance(avatar, state?.avatar);
     updateAvatarLabel(avatar, state?.name);
   }
@@ -821,8 +1026,29 @@ function updateLocalPlayerAvatar() {
     0,
     "YXZ",
   );
+  updateAvatarEquipment(avatar, state);
   applyAvatarAppearance(avatar, state.avatar);
   updateAvatarLabel(avatar, state.name);
+}
+
+function updateAvatarEquipment(avatar, state) {
+  if (!avatar) {
+    return;
+  }
+
+  const dead = state?.dead === true;
+  const jetpackVisible = state?.jetpackActive === true && !dead;
+  const parachuteVisible = state?.parachuteActive === true && !dead;
+  const yaw = Number(state?.yaw) || 0;
+
+  if (avatar.jetpack) {
+    avatar.jetpack.visible = jetpackVisible;
+    avatar.jetpack.position.set(-Math.sin(yaw) * 0.62, 0.02, Math.cos(yaw) * 0.62);
+    avatar.jetpack.rotation.set(0, -yaw, 0);
+  }
+  if (avatar.parachute) {
+    avatar.parachute.visible = parachuteVisible;
+  }
 }
 
 function updateCamera() {
@@ -846,6 +1072,114 @@ function updateCamera() {
   const minCameraY = terrainBaseForSphereAt(camera.position.x, camera.position.z, 0.2) + 0.6;
   camera.position.y = Math.max(camera.position.y, minCameraY);
   cameraTarget.copy(headPosition);
+}
+
+function createBuildScene() {
+  const root = new THREE.Group();
+  scene.add(root);
+
+  const platformMaterial = new THREE.MeshStandardMaterial({
+    color: 0xb8c1cc,
+    roughness: 0.74,
+    metalness: 0.12,
+  });
+  const platformEdgeMaterial = new THREE.MeshStandardMaterial({
+    color: 0x8f99a8,
+    roughness: 0.8,
+    metalness: 0.16,
+  });
+  const blockMaterial = new THREE.MeshStandardMaterial({
+    color: 0x8a9098,
+    roughness: 0.92,
+    metalness: 0.02,
+  });
+
+  const platformGroup = new THREE.Group();
+  root.add(platformGroup);
+  const blockGroup = new THREE.Group();
+  root.add(blockGroup);
+
+  const interactTargets = [];
+  for (const platform of BUILD_PLATFORMS) {
+    const terrainY = terrainHeight(platform.x, platform.z);
+    const body = new THREE.Mesh(
+      new THREE.BoxGeometry(platform.width, PLATFORM_THICKNESS, platform.depth),
+      platformMaterial,
+    );
+    body.castShadow = true;
+    body.receiveShadow = true;
+    body.position.set(platform.x, terrainY + platform.topY - PLATFORM_THICKNESS * 0.5, platform.z);
+    body.userData.buildKind = "platform";
+    body.userData.platform = platform;
+    platformGroup.add(body);
+    interactTargets.push(body);
+
+    const trim = new THREE.Mesh(
+      new THREE.BoxGeometry(platform.width + 0.18, 0.14, platform.depth + 0.18),
+      platformEdgeMaterial,
+    );
+    trim.castShadow = true;
+    trim.receiveShadow = true;
+    trim.position.set(platform.x, terrainY + platform.topY + 0.07, platform.z);
+    platformGroup.add(trim);
+  }
+
+  return {
+    root,
+    platformGroup,
+    blockGroup,
+    interactTargets,
+    blockMaterial,
+    blockMeshesByKey: new Map(),
+  };
+}
+
+function syncRenderedBlocks() {
+  const nextKeys = new Set(net.blocksByKey.keys());
+
+  for (const [key, mesh] of buildScene.blockMeshesByKey) {
+    if (nextKeys.has(key)) {
+      continue;
+    }
+    buildScene.blockGroup.remove(mesh);
+    disposeMesh(mesh);
+    buildScene.blockMeshesByKey.delete(key);
+    const index = buildScene.interactTargets.indexOf(mesh);
+    if (index >= 0) {
+      buildScene.interactTargets.splice(index, 1);
+    }
+  }
+
+  for (const [key, block] of net.blocksByKey) {
+    let mesh = buildScene.blockMeshesByKey.get(key);
+    if (!mesh) {
+      mesh = new THREE.Mesh(new THREE.BoxGeometry(BLOCK_SIZE, BLOCK_SIZE, BLOCK_SIZE), buildScene.blockMaterial);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.buildKind = "block";
+      buildScene.blockGroup.add(mesh);
+      buildScene.blockMeshesByKey.set(key, mesh);
+      buildScene.interactTargets.push(mesh);
+    }
+
+    mesh.position.set(block.x, terrainHeight(block.x, block.z) + block.y, block.z);
+    mesh.userData.block = block;
+  }
+}
+
+function clearRenderedBlocks() {
+  for (const [key, mesh] of buildScene.blockMeshesByKey) {
+    buildScene.blockGroup.remove(mesh);
+    disposeMesh(mesh);
+    buildScene.blockMeshesByKey.delete(key);
+  }
+  buildScene.interactTargets = buildScene.interactTargets.filter((target) => target.userData.buildKind !== "block");
+}
+
+function disposeMesh(mesh) {
+  if (mesh.geometry) {
+    mesh.geometry.dispose();
+  }
 }
 
 function getOrCreatePlayerAvatar(playerId) {
@@ -919,11 +1253,19 @@ function getOrCreatePlayerAvatar(playerId) {
   label.position.set(0, AVATAR_LABEL_Y, 0);
   root.add(label);
 
+  const jetpack = createAvatarJetpack();
+  root.add(jetpack);
+
+  const parachute = createAvatarParachute();
+  root.add(parachute);
+
   scene.add(root);
   const avatar = {
     root,
     ball,
     face,
+    jetpack,
+    parachute,
     bodyMaterial,
     label,
     labelTexture: label.material.map,
@@ -1137,6 +1479,187 @@ function createMrPenguin() {
       rightFoot,
     ],
   };
+}
+
+function createAvatarJetpack() {
+  const group = new THREE.Group();
+  group.visible = false;
+  group.position.set(0, 0.02, 0.62);
+
+  const frameMaterial = new THREE.MeshStandardMaterial({
+    color: 0x2c3442,
+    roughness: 0.72,
+    metalness: 0.22,
+  });
+  const tankMaterial = new THREE.MeshStandardMaterial({
+    color: 0xdbe6f4,
+    roughness: 0.34,
+    metalness: 0.7,
+    emissive: 0x244a62,
+    emissiveIntensity: 0.16,
+  });
+  const accentMaterial = new THREE.MeshStandardMaterial({
+    color: 0xff7043,
+    roughness: 0.46,
+    metalness: 0.18,
+    emissive: 0x6f2616,
+    emissiveIntensity: 0.22,
+  });
+  const nozzleMaterial = new THREE.MeshStandardMaterial({
+    color: 0x565f6f,
+    roughness: 0.42,
+    metalness: 0.6,
+  });
+  const glowMaterial = new THREE.MeshStandardMaterial({
+    color: 0xfff1b8,
+    emissive: 0xff9d2f,
+    emissiveIntensity: 0.85,
+    roughness: 0.3,
+    metalness: 0.02,
+  });
+
+  const spine = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.92, 0.2), frameMaterial);
+  spine.castShadow = true;
+  spine.position.set(0, 0.02, 0.02);
+  group.add(spine);
+
+  const upperPlate = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.16, 0.24), frameMaterial);
+  upperPlate.castShadow = true;
+  upperPlate.position.set(0, 0.28, 0.03);
+  group.add(upperPlate);
+
+  const lowerPlate = upperPlate.clone();
+  lowerPlate.position.y = -0.26;
+  group.add(lowerPlate);
+
+  const core = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.4, 0.22), accentMaterial);
+  core.castShadow = true;
+  core.position.set(0, 0.02, 0.09);
+  group.add(core);
+
+  const ventGeometry = new THREE.BoxGeometry(0.18, 0.045, 0.04);
+  for (const ventY of [-0.08, 0.02, 0.12]) {
+    const vent = new THREE.Mesh(ventGeometry, frameMaterial);
+    vent.castShadow = true;
+    vent.position.set(0, ventY, 0.22);
+    group.add(vent);
+  }
+
+  const tankGeometry = new THREE.CapsuleGeometry(0.12, 0.5, 6, 14);
+  const leftTank = new THREE.Mesh(tankGeometry, tankMaterial);
+  leftTank.castShadow = true;
+  leftTank.rotation.z = Math.PI;
+  leftTank.position.set(-0.31, 0.03, -0.02);
+  const rightTank = leftTank.clone();
+  rightTank.position.x = 0.28;
+  group.add(leftTank, rightTank);
+
+  const tankBandGeometry = new THREE.BoxGeometry(0.1, 0.76, 0.06);
+  const leftBand = new THREE.Mesh(tankBandGeometry, frameMaterial);
+  leftBand.castShadow = true;
+  leftBand.position.set(-0.31, 0.03, 0.11);
+  const rightBand = leftBand.clone();
+  rightBand.position.x = 0.31;
+  group.add(leftBand, rightBand);
+
+  const strapGeometry = new THREE.BoxGeometry(0.82, 0.08, 0.08);
+  const strapMaterial = new THREE.MeshStandardMaterial({ color: 0x202734, roughness: 0.84, metalness: 0.06 });
+  const topStrap = new THREE.Mesh(strapGeometry, strapMaterial);
+  topStrap.castShadow = true;
+  topStrap.position.set(0, 0.21, 0.12);
+  const bottomStrap = topStrap.clone();
+  bottomStrap.position.y = -0.18;
+  group.add(topStrap, bottomStrap);
+
+  const hoseCurveLeft = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-0.16, -0.08, 0.15),
+    new THREE.Vector3(-0.22, -0.2, 0.14),
+    new THREE.Vector3(-0.24, -0.28, 0.05),
+  ]);
+  const hoseGeometry = new THREE.TubeGeometry(hoseCurveLeft, 14, 0.026, 8, false);
+  const hoseMaterial = new THREE.MeshStandardMaterial({ color: 0x1a1f29, roughness: 0.9, metalness: 0.04 });
+  const leftHose = new THREE.Mesh(hoseGeometry, hoseMaterial);
+  leftHose.castShadow = true;
+  const rightHose = leftHose.clone();
+  rightHose.scale.x = -1;
+  group.add(leftHose, rightHose);
+
+  const nozzleOuterGeometry = new THREE.CylinderGeometry(0.08, 0.11, 0.22, 14);
+  const leftNozzle = new THREE.Mesh(nozzleOuterGeometry, nozzleMaterial);
+  leftNozzle.castShadow = true;
+  leftNozzle.position.set(-0.28, -0.33, 0.02);
+  const rightNozzle = leftNozzle.clone();
+  rightNozzle.position.x = 0.28;
+  group.add(leftNozzle, rightNozzle);
+
+  const nozzleInnerGeometry = new THREE.CylinderGeometry(0.045, 0.065, 0.16, 12);
+  const leftNozzleInner = new THREE.Mesh(nozzleInnerGeometry, frameMaterial);
+  leftNozzleInner.castShadow = true;
+  leftNozzleInner.position.set(-0.28, -0.35, 0.02);
+  const rightNozzleInner = leftNozzleInner.clone();
+  rightNozzleInner.position.x = 0.28;
+  group.add(leftNozzleInner, rightNozzleInner);
+
+  const glowGeometry = new THREE.SphereGeometry(0.05, 10, 8);
+  const leftGlow = new THREE.Mesh(glowGeometry, glowMaterial);
+  leftGlow.position.set(-0.28, -0.46, 0.02);
+  const rightGlow = leftGlow.clone();
+  rightGlow.position.x = 0.28;
+  group.add(leftGlow, rightGlow);
+
+  const finGeometry = new THREE.BoxGeometry(0.08, 0.3, 0.02);
+  const leftFin = new THREE.Mesh(finGeometry, accentMaterial);
+  leftFin.castShadow = true;
+  leftFin.position.set(-0.42, -0.02, 0.02);
+  leftFin.rotation.z = -0.28;
+  const rightFin = leftFin.clone();
+  rightFin.position.x = 0.42;
+  rightFin.rotation.z = 0.28;
+  group.add(leftFin, rightFin);
+
+  return group;
+}
+
+function createAvatarParachute() {
+  const group = new THREE.Group();
+  group.visible = false;
+  group.position.set(0, 2.45, 0);
+
+  const canopyGeometry = new THREE.SphereGeometry(1.55, 24, 16, 0, Math.PI * 2, 0, Math.PI / 2.15);
+  const canopyMaterial = new THREE.MeshStandardMaterial({
+    color: 0xff5a48,
+    roughness: 0.64,
+    metalness: 0.03,
+    side: THREE.DoubleSide,
+  });
+  const canopy = new THREE.Mesh(canopyGeometry, canopyMaterial);
+  canopy.castShadow = true;
+  canopy.receiveShadow = true;
+  canopy.position.y = -0.12;
+  group.add(canopy);
+
+  const capGeometry = new THREE.SphereGeometry(0.2, 12, 10);
+  const capMaterial = new THREE.MeshStandardMaterial({ color: 0xfde6c8, roughness: 0.7, metalness: 0.04 });
+  const cap = new THREE.Mesh(capGeometry, capMaterial);
+  cap.castShadow = true;
+  cap.position.set(0, -0.08, 0);
+  group.add(cap);
+
+  const cordMaterial = new THREE.LineBasicMaterial({ color: 0xf7f0e4, transparent: true, opacity: 0.92 });
+  const anchors = [
+    [-0.95, 0.1, -0.2],
+    [0.95, 0.1, -0.2],
+    [-0.72, 0.1, 0.62],
+    [0.72, 0.1, 0.62],
+  ];
+  for (const [x, y, z] of anchors) {
+    const points = [new THREE.Vector3(x, y, z), new THREE.Vector3(x * 0.12, -2.18, z * 0.12)];
+    const geometry = new THREE.BufferGeometry().setFromPoints(points);
+    const line = new THREE.Line(geometry, cordMaterial);
+    group.add(line);
+  }
+
+  return group;
 }
 
 function createSpawnTemple() {
@@ -1850,6 +2373,40 @@ function setHelpStatus(text, title = "Click to Play") {
   }
 }
 
+function updateThreatOverlay() {
+  if (!threatOverlay) {
+    return;
+  }
+
+  if (isLocalPlayerDead()) {
+    threatOverlay.hidden = true;
+    return;
+  }
+
+  const targeted =
+    typeof net.playerId === "string" &&
+    net.penguinState?.state === "chase" &&
+    net.penguinState?.angerTargetPlayerId === net.playerId;
+
+  threatOverlay.hidden = !targeted;
+}
+
+function updateDeathOverlay() {
+  if (!deathOverlay) {
+    return;
+  }
+
+  deathOverlay.hidden = !isLocalPlayerDead();
+}
+
+function isLocalPlayerDead() {
+  if (!net.playerId) {
+    return false;
+  }
+
+  return net.playersById.get(net.playerId)?.dead === true;
+}
+
 function initConnectUi() {
   const savedNickname = window.localStorage.getItem("hra.nickname");
   const savedAvatarColor = window.localStorage.getItem("hra.avatarColor");
@@ -1874,7 +2431,10 @@ function initConnectUi() {
   }
   renderAvatarPreview(net.avatarColor, net.avatarPattern);
   updateConnectUi();
-  setHelpStatus("Enter nickname and connect. Then click panel or press L to capture mouse.", "Ready");
+  setHelpStatus(
+    "Enter nickname and connect. Then click panel or press L to capture mouse. SPACE jumps, SHIFT + SPACE uses jetpack, CTRL opens parachute while falling. Left click breaks blocks, right click places them on build platforms.",
+    "Ready",
+  );
 }
 
 function startConnectFromUi() {
