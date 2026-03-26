@@ -15,6 +15,9 @@ const DEFAULT_AVATAR_PATTERN = "stripes";
 const MAX_PITCH = THREE.MathUtils.degToRad(75);
 const FACE_PITCH_UP_BIAS = THREE.MathUtils.degToRad(4);
 const LOOK_AHEAD_DISTANCE = 16.0;
+const THIRD_PERSON_CAMERA_DISTANCE = 6.4;
+const THIRD_PERSON_FRONT_DISTANCE = 4.2;
+const THIRD_PERSON_CAMERA_HEIGHT = 2.2;
 const INPUT_SEND_HZ = 20;
 const INPUT_SEND_DT = 1 / INPUT_SEND_HZ;
 const INTERPOLATION_BACK_TICKS = 2;
@@ -23,8 +26,12 @@ const INPUT_BUTTON_FORWARD = 1 << 1;
 const INPUT_BUTTON_BACKWARD = 1 << 2;
 const INPUT_BUTTON_LEFT = 1 << 3;
 const INPUT_BUTTON_RIGHT = 1 << 4;
+const PENGUIN_PICKUP_DISTANCE = 3.1;
+const PENGUIN_HELD_OFFSET_FORWARD = 1.15;
+const PENGUIN_HELD_OFFSET_UP = 0.46;
+const PENGUIN_EXPLOSION_FLASH_SECONDS = 0.28;
 const DEBUG_NET = new URLSearchParams(window.location.search).get("debugNet") === "1";
-const WS_PORT = parsePort(import.meta.env.VITE_WS_PORT, 8010);
+const WS_PORT = parsePort(import.meta.env.VITE_WS_PORT, 9005);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87c9ff);
@@ -91,6 +98,8 @@ const terrain = new THREE.Mesh(terrainGeometry, terrainMaterial);
 terrain.receiveShadow = true;
 scene.add(terrain);
 
+createSpawnTemple();
+
 const mrPenguin = createMrPenguin();
 
 const skyDome = new THREE.Mesh(
@@ -147,11 +156,21 @@ const net = {
   reconnectEnabled: false,
 };
 
+const cameraMode = {
+  index: 0,
+};
+
+const penguinFx = {
+  particles: [],
+};
+
 const cameraTarget = new THREE.Vector3();
 const lookDirection = new THREE.Vector3();
 const rollDelta = new THREE.Vector3();
 const rollAxis = new THREE.Vector3();
 const rollQuat = new THREE.Quaternion();
+const pointerNdc = new THREE.Vector2();
+const raycaster = new THREE.Raycaster();
 let dragLookActive = false;
 let hasEverCapturedPointer = false;
 
@@ -187,6 +206,15 @@ const onKey = (pressed) => (event) => {
       break;
     case "KeyL":
       if (pressed) togglePointerLock();
+      break;
+    case "KeyE":
+      if (pressed) tryTogglePenguinPickup();
+      break;
+    case "F5":
+      if (pressed) {
+        event.preventDefault();
+        cycleCameraMode();
+      }
       break;
     default:
       break;
@@ -267,7 +295,17 @@ document.addEventListener("mousemove", (event) => {
 renderer.domElement.addEventListener("mousedown", (event) => {
   if (event.button === 0 && document.pointerLockElement !== renderer.domElement) {
     dragLookActive = true;
+    return;
   }
+
+  if (event.button === 2) {
+    event.preventDefault();
+    tryAngerPenguinFromPointer(event);
+  }
+});
+
+renderer.domElement.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
 });
 
 window.addEventListener("mouseup", () => {
@@ -295,6 +333,7 @@ function animate() {
   syncLocalPlayerFromServer();
   syncRenderedPlayersFromServer();
   updateMrPenguin(dt);
+  updatePenguinExplosionFx(dt);
   updateNetDebug();
 
   lookDirection.set(
@@ -302,8 +341,8 @@ function animate() {
     Math.sin(player.pitch),
     -Math.cos(player.courseYaw) * Math.cos(player.pitch),
   );
-  camera.position.copy(player.position);
-  cameraTarget.copy(camera.position).addScaledVector(lookDirection, LOOK_AHEAD_DISTANCE);
+  updateLocalPlayerAvatar();
+  updateCamera();
   camera.lookAt(cameraTarget);
 
   renderer.render(scene, camera);
@@ -552,7 +591,8 @@ function pushPenguinSample(state, tick, nowMs) {
     y: Number(position.y) || 0,
     z: Number(position.z) || 0,
     yaw: Number(state.yaw) || 0,
-    state: state.state === "walk" ? "walk" : "idle",
+    state: sanitizePenguinState(state.state),
+    stateTimer: Number(state.stateTimer) || 0,
   };
 
   const samples = net.penguinSamples;
@@ -566,6 +606,19 @@ function pushPenguinSample(state, tick, nowMs) {
   if (samples.length > 40) {
     samples.splice(0, samples.length - 40);
   }
+}
+
+function sanitizePenguinState(rawState) {
+  if (
+    rawState === "walk" ||
+    rawState === "held" ||
+    rawState === "inflating" ||
+    rawState === "exploded" ||
+    rawState === "chase"
+  ) {
+    return rawState;
+  }
+  return "idle";
 }
 
 function sendInputTicks(frameDt) {
@@ -600,6 +653,89 @@ function buildButtonsBitmask() {
   if (keys.left) mask |= INPUT_BUTTON_LEFT;
   if (keys.right) mask |= INPUT_BUTTON_RIGHT;
   return mask;
+}
+
+function tryTogglePenguinPickup() {
+  if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  const penguinState = net.penguinState;
+  if (!penguinState) {
+    return;
+  }
+
+  if (penguinState.heldByPlayerId && penguinState.heldByPlayerId !== net.playerId) {
+    return;
+  }
+
+  const playerState = net.playersById.get(net.playerId);
+  const playerPosition = playerState?.position;
+  const penguinPosition = penguinState.position;
+  if (!penguinState.heldByPlayerId && playerPosition && penguinPosition) {
+    const dx = (Number(penguinPosition.x) || 0) - (Number(playerPosition.x) || 0);
+    const dz = (Number(penguinPosition.z) || 0) - (Number(playerPosition.z) || 0);
+    if (Math.hypot(dx, dz) > PENGUIN_PICKUP_DISTANCE) {
+      return;
+    }
+  }
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "togglePenguinPickup",
+    }),
+  );
+}
+
+function tryAngerPenguinFromPointer(event) {
+  if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  if (!mrPenguin.clickTargets || mrPenguin.clickTargets.length === 0) {
+    return;
+  }
+
+  const pointerLocked = document.pointerLockElement === renderer.domElement;
+  if (pointerLocked) {
+    pointerNdc.set(0, 0);
+  } else {
+    const rect = renderer.domElement.getBoundingClientRect();
+    const nx = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+    pointerNdc.set(nx, ny);
+  }
+
+  raycaster.setFromCamera(pointerNdc, camera);
+  const hits = raycaster.intersectObjects(mrPenguin.clickTargets, false);
+  if (hits.length === 0) {
+    return;
+  }
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "angerPenguin",
+    }),
+  );
+}
+
+function cycleCameraMode() {
+  cameraMode.index = (cameraMode.index + 1) % 3;
+  updateLocalPlayerAvatar();
+
+  if (cameraMode.index === 0) {
+    setHelpStatus("First person view.", "Camera");
+    return;
+  }
+
+  if (cameraMode.index === 1) {
+    setHelpStatus("Third person back view.", "Camera");
+    return;
+  }
+
+  setHelpStatus("Third person front view.", "Camera");
 }
 
 function syncLocalPlayerFromServer() {
@@ -657,6 +793,59 @@ function syncRenderedPlayersFromServer() {
     applyAvatarAppearance(avatar, state?.avatar);
     updateAvatarLabel(avatar, state?.name);
   }
+}
+
+function updateLocalPlayerAvatar() {
+  if (!net.playerId) {
+    removePlayerAvatar("__local__");
+    return;
+  }
+
+  if (cameraMode.index === 0) {
+    removePlayerAvatar("__local__");
+    return;
+  }
+
+  const state = net.playersById.get(net.playerId);
+  if (!state) {
+    return;
+  }
+
+  const avatar = getOrCreatePlayerAvatar("__local__");
+  avatar.root.visible = true;
+  avatar.root.position.set(player.position.x, player.position.y - PLAYER_HEIGHT + AVATAR_BALL_RADIUS, player.position.z);
+  updateAvatarRolling(avatar);
+  avatar.face.rotation.set(
+    THREE.MathUtils.clamp(Number(state.pitch) || 0, -MAX_PITCH, MAX_PITCH) + FACE_PITCH_UP_BIAS,
+    -(Number(state.yaw) || 0),
+    0,
+    "YXZ",
+  );
+  applyAvatarAppearance(avatar, state.avatar);
+  updateAvatarLabel(avatar, state.name);
+}
+
+function updateCamera() {
+  const headPosition = cameraTarget.copy(player.position);
+
+  if (cameraMode.index === 0) {
+    camera.position.copy(headPosition);
+    cameraTarget.copy(camera.position).addScaledVector(lookDirection, LOOK_AHEAD_DISTANCE);
+    return;
+  }
+
+  const orbitDirection = lookDirection.clone();
+  if (orbitDirection.lengthSq() < 1e-6) {
+    orbitDirection.set(0, 0, -1);
+  } else {
+    orbitDirection.normalize();
+  }
+
+  const distance = cameraMode.index === 1 ? THIRD_PERSON_CAMERA_DISTANCE : -THIRD_PERSON_FRONT_DISTANCE;
+  camera.position.copy(headPosition).addScaledVector(orbitDirection, -distance);
+  const minCameraY = terrainBaseForSphereAt(camera.position.x, camera.position.z, 0.2) + 0.6;
+  camera.position.y = Math.max(camera.position.y, minCameraY);
+  cameraTarget.copy(headPosition);
 }
 
 function getOrCreatePlayerAvatar(playerId) {
@@ -790,8 +979,8 @@ function createMrPenguin() {
 
   const belly = new THREE.Mesh(new THREE.SphereGeometry(PENGUIN_BODY_RADIUS * 0.72, 20, 16), bellyMaterial);
   belly.castShadow = true;
-  belly.position.set(0, -0.02, 0.24);
-  belly.scale.set(0.66, 0.8, 0.34);
+  belly.position.set(0, -0.01, 0.26);
+  belly.scale.set(0.76, 0.92, 0.42);
   sway.add(belly);
 
   const head = new THREE.Mesh(new THREE.SphereGeometry(0.43, 24, 20), bodyMaterial);
@@ -908,6 +1097,17 @@ function createMrPenguin() {
     root,
     sway,
     label,
+    body,
+    head,
+    face,
+    belly,
+    beak,
+    bodyMaterial,
+    bellyMaterial,
+    faceMaterial,
+    blushMaterial,
+    leftEyeWhite,
+    rightEyeWhite,
     leftEye,
     rightEye,
     leftWing,
@@ -918,7 +1118,195 @@ function createMrPenguin() {
     blink: Math.random() * 1.5,
     lastX: root.position.x,
     lastZ: root.position.z,
+    previousState: "idle",
+    clickTargets: [
+      body,
+      belly,
+      head,
+      face,
+      beak,
+      leftEyeWhite,
+      rightEyeWhite,
+      leftEye,
+      rightEye,
+      leftBlush,
+      rightBlush,
+      leftWing,
+      rightWing,
+      leftFoot,
+      rightFoot,
+    ],
   };
+}
+
+function createSpawnTemple() {
+  const root = new THREE.Group();
+  const spawnX = 0;
+  const spawnZ = 0;
+  const baseY = terrainHeight(spawnX, spawnZ) + 0.12;
+  root.position.set(spawnX, baseY, spawnZ);
+
+  const marbleMaterial = new THREE.MeshStandardMaterial({
+    color: 0xf7f7f2,
+    roughness: 0.62,
+    metalness: 0.02,
+  });
+  const marbleShadeMaterial = new THREE.MeshStandardMaterial({
+    color: 0xe6e5dc,
+    roughness: 0.68,
+    metalness: 0.02,
+  });
+  const accentMaterial = new THREE.MeshStandardMaterial({
+    color: 0xd8d2c3,
+    roughness: 0.74,
+    metalness: 0.01,
+  });
+
+  const podium = new THREE.Mesh(new THREE.BoxGeometry(28, 1.8, 22), marbleShadeMaterial);
+  podium.receiveShadow = true;
+  podium.castShadow = true;
+  podium.position.y = 0.9;
+  root.add(podium);
+
+  const innerPodium = new THREE.Mesh(new THREE.BoxGeometry(22, 0.9, 16), marbleMaterial);
+  innerPodium.receiveShadow = true;
+  innerPodium.castShadow = true;
+  innerPodium.position.y = 2.1;
+  root.add(innerPodium);
+
+  const stairGeometry = new THREE.BoxGeometry(12, 0.36, 2.3);
+  for (let i = 0; i < 4; i += 1) {
+    const stair = new THREE.Mesh(stairGeometry, marbleMaterial);
+    stair.receiveShadow = true;
+    stair.castShadow = true;
+    stair.position.set(0, 0.18 + i * 0.36, 9.6 - i * 1.55);
+    stair.scale.x = 1 + i * 0.18;
+    root.add(stair);
+  }
+
+  const columnGeometry = new THREE.CylinderGeometry(0.66, 0.78, 8.6, 18, 1);
+  const capitalGeometry = new THREE.CylinderGeometry(0.96, 0.82, 0.52, 18, 1);
+  const baseGeometry = new THREE.CylinderGeometry(0.9, 1.02, 0.38, 18, 1);
+  const columnXs = [-8.2, -4.1, 0, 4.1, 8.2];
+  const sideZs = [-5.9, 5.9];
+
+  for (const x of columnXs) {
+    for (const z of sideZs) {
+      if (x === 0 && z === 5.9) {
+        continue;
+      }
+      addTempleColumn(root, x, 6.75, z, columnGeometry, capitalGeometry, baseGeometry, marbleMaterial, accentMaterial);
+    }
+  }
+
+  const sideXs = [-10.1, 10.1];
+  const sideColumnsZ = [-2.95, 0, 2.95];
+  for (const x of sideXs) {
+    for (const z of sideColumnsZ) {
+      addTempleColumn(root, x, 6.75, z, columnGeometry, capitalGeometry, baseGeometry, marbleMaterial, accentMaterial);
+    }
+  }
+
+  const architrave = new THREE.Mesh(new THREE.BoxGeometry(23.6, 1.2, 14.2), marbleMaterial);
+  architrave.castShadow = true;
+  architrave.receiveShadow = true;
+  architrave.position.y = 11.2;
+  root.add(architrave);
+
+  const frieze = new THREE.Mesh(new THREE.BoxGeometry(24.6, 0.78, 15.2), accentMaterial);
+  frieze.castShadow = true;
+  frieze.receiveShadow = true;
+  frieze.position.y = 12.15;
+  root.add(frieze);
+
+  const frontPediment = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 7.2, 24.8, 3, 1), marbleMaterial);
+  frontPediment.rotation.z = Math.PI / 2;
+  frontPediment.rotation.y = Math.PI / 2;
+  frontPediment.position.set(0, 13.45, 7.45);
+  frontPediment.castShadow = true;
+  root.add(frontPediment);
+
+  const backPediment = frontPediment.clone();
+  backPediment.position.z = -7.45;
+  root.add(backPediment);
+
+  const roofLeft = new THREE.Mesh(new THREE.BoxGeometry(12.8, 0.56, 15), marbleShadeMaterial);
+  roofLeft.position.set(-3.35, 14.35, 0);
+  roofLeft.rotation.z = -0.34;
+  roofLeft.castShadow = true;
+  roofLeft.receiveShadow = true;
+  root.add(roofLeft);
+
+  const roofRight = roofLeft.clone();
+  roofRight.position.x = 3.35;
+  roofRight.rotation.z = 0.34;
+  root.add(roofRight);
+
+  const rearWall = new THREE.Mesh(new THREE.BoxGeometry(15.6, 6.2, 0.7), marbleShadeMaterial);
+  rearWall.position.set(0, 6.2, -5.45);
+  rearWall.castShadow = true;
+  rearWall.receiveShadow = true;
+  root.add(rearWall);
+
+  const altar = new THREE.Mesh(new THREE.BoxGeometry(4.2, 2.1, 3.2), marbleMaterial);
+  altar.position.set(0, 3.15, -0.5);
+  altar.castShadow = true;
+  altar.receiveShadow = true;
+  root.add(altar);
+
+  const brazierGeometry = new THREE.CylinderGeometry(0.58, 0.8, 0.75, 16);
+  for (const x of [-5.8, 5.8]) {
+    const brazier = new THREE.Mesh(brazierGeometry, accentMaterial);
+    brazier.position.set(x, 3.2, 6.6);
+    brazier.castShadow = true;
+    brazier.receiveShadow = true;
+    root.add(brazier);
+
+    const fire = new THREE.Mesh(
+      new THREE.ConeGeometry(0.34, 0.9, 7),
+      new THREE.MeshStandardMaterial({
+        color: 0xfff0c7,
+        emissive: 0xffd27a,
+        emissiveIntensity: 0.85,
+        roughness: 0.42,
+      }),
+    );
+    fire.position.set(x, 3.95, 6.6);
+    fire.castShadow = true;
+    root.add(fire);
+  }
+
+  scene.add(root);
+}
+
+function addTempleColumn(
+  root,
+  x,
+  y,
+  z,
+  columnGeometry,
+  capitalGeometry,
+  baseGeometry,
+  shaftMaterial,
+  accentMaterial,
+) {
+  const shaft = new THREE.Mesh(columnGeometry, shaftMaterial);
+  shaft.position.set(x, y, z);
+  shaft.castShadow = true;
+  shaft.receiveShadow = true;
+  root.add(shaft);
+
+  const capital = new THREE.Mesh(capitalGeometry, accentMaterial);
+  capital.position.set(x, y + 4.55, z);
+  capital.castShadow = true;
+  capital.receiveShadow = true;
+  root.add(capital);
+
+  const base = new THREE.Mesh(baseGeometry, accentMaterial);
+  base.position.set(x, y - 4.5, z);
+  base.castShadow = true;
+  base.receiveShadow = true;
+  root.add(base);
 }
 
 function updateMrPenguin(dt) {
@@ -933,39 +1321,169 @@ function updateMrPenguin(dt) {
   const z = sample ? sample.z : Number(authoritative.position.z) || 0;
   const y = sample ? sample.y : Number(authoritative.position.y) || 0;
   const yaw = sample ? sample.yaw : Number(authoritative.yaw) || 0;
-  const state = sample?.state ?? authoritative?.state ?? "idle";
+  const state = sample?.state ?? sanitizePenguinState(authoritative?.state);
+  const stateTimer = Number(authoritative?.stateTimer) || 0;
+  const held = typeof authoritative?.heldByPlayerId === "string";
+  const holderId = authoritative?.heldByPlayerId;
+  const inflating = state === "inflating";
+  const exploded = state === "exploded";
+  const chasing = state === "chase";
+  const explosionFlash = exploded && stateTimer > 5 - PENGUIN_EXPLOSION_FLASH_SECONDS;
+  if (state === "exploded" && mrPenguin.previousState !== "exploded") {
+    spawnPenguinExplosionFx(x, y, z);
+  }
+  mrPenguin.previousState = state;
 
   const dx = x - mrPenguin.lastX;
   const dz = z - mrPenguin.lastZ;
   mrPenguin.lastX = x;
   mrPenguin.lastZ = z;
   const horizontalSpeed = dt > 0 ? Math.hypot(dx, dz) / dt : 0;
-  const walking = state === "walk" || horizontalSpeed > 0.2;
+  const walking = !held && !inflating && !exploded && (state === "walk" || chasing || horizontalSpeed > 0.2);
 
-  mrPenguin.root.position.x = x;
-  mrPenguin.root.position.z = z;
-  mrPenguin.root.rotation.y = yaw;
-  const groundY = terrainBaseForSphereAt(x, z, PENGUIN_BODY_RADIUS);
-  mrPenguin.root.position.y = groundY + PENGUIN_BODY_RADIUS + 0.08;
-  mrPenguin.root.visible = true;
+  if (held && typeof holderId === "string") {
+    const holderState = net.playersById.get(holderId);
+    const holderSample = sampleInterpolatedPosition(holderId);
+    const holderPosition = holderId === net.playerId
+      ? { x: player.position.x, y: player.position.y - PLAYER_HEIGHT, z: player.position.z }
+      : holderSample ?? holderState?.position;
+
+    if (holderPosition) {
+      const holderX = Number(holderPosition.x) || 0;
+      const holderY = holderId === net.playerId
+        ? Number(holderPosition.y) || 0
+        : terrainBaseForSphereAt(holderX, Number(holderPosition.z) || 0, AVATAR_BALL_RADIUS) +
+          Math.max(0, Number(holderPosition.y) || 0) +
+          AVATAR_BALL_RADIUS;
+      const holderZ = Number(holderPosition.z) || 0;
+      const holderYaw = Number(holderState?.yaw) || yaw;
+      mrPenguin.root.position.x = holderX + Math.sin(holderYaw) * PENGUIN_HELD_OFFSET_FORWARD;
+      mrPenguin.root.position.z = holderZ - Math.cos(holderYaw) * PENGUIN_HELD_OFFSET_FORWARD;
+      mrPenguin.root.position.y = holderY + PENGUIN_HELD_OFFSET_UP;
+      mrPenguin.root.rotation.y = holderYaw;
+    } else {
+      mrPenguin.root.position.x = x;
+      mrPenguin.root.position.z = z;
+      mrPenguin.root.rotation.y = yaw;
+      mrPenguin.root.position.y = y + PENGUIN_BODY_RADIUS;
+    }
+  } else {
+    mrPenguin.root.position.x = x;
+    mrPenguin.root.position.z = z;
+    mrPenguin.root.rotation.y = yaw;
+    const groundY = terrainBaseForSphereAt(x, z, PENGUIN_BODY_RADIUS);
+    mrPenguin.root.position.y = groundY + Math.max(0, y) + PENGUIN_BODY_RADIUS + 0.08;
+  }
+  mrPenguin.root.visible = !exploded || explosionFlash;
 
   mrPenguin.phase += dt * (walking ? 9.2 : 2.2);
   const walkCycle = Math.sin(mrPenguin.phase);
-  const bounce = walking ? Math.abs(walkCycle) * 0.075 : Math.sin(mrPenguin.phase * 0.55) * 0.024;
-  const swayAngle = walking ? walkCycle * 0.12 : Math.sin(mrPenguin.phase * 0.35) * 0.025;
+  const inflateProgress = inflating ? THREE.MathUtils.clamp(1 - stateTimer / 1.2, 0, 1) : 0;
+  const bounce = inflating
+    ? Math.sin(mrPenguin.phase * 3.6) * 0.045
+    : walking
+      ? Math.abs(walkCycle) * 0.075
+      : Math.sin(mrPenguin.phase * 0.55) * 0.024;
+  const swayAngle = inflating
+    ? Math.sin(mrPenguin.phase * 3.1) * 0.1
+    : walking
+      ? walkCycle * 0.12
+      : Math.sin(mrPenguin.phase * 0.35) * 0.025;
   mrPenguin.sway.position.y = bounce;
-  mrPenguin.sway.rotation.z = swayAngle;
-  mrPenguin.leftWing.rotation.z = 0.58 + (walking ? walkCycle * 0.22 : 0.12);
-  mrPenguin.rightWing.rotation.z = -0.58 - (walking ? walkCycle * 0.22 : 0.12);
+  mrPenguin.sway.rotation.z = swayAngle + (held ? Math.sin(mrPenguin.phase * 1.8) * 0.05 : 0);
+  const bodyScale = explosionFlash ? 1.95 : 1 + inflateProgress * 0.7;
+  mrPenguin.body.scale.set(0.82 * bodyScale, 0.96 * bodyScale, 0.82 * bodyScale);
+  mrPenguin.head.scale.set(bodyScale, bodyScale, bodyScale);
+  mrPenguin.face.scale.set(0.96 * bodyScale, 0.9 * bodyScale, 0.58 * bodyScale);
+  mrPenguin.belly.scale.set(0.76 * bodyScale, (held ? 0.96 : 0.92) * bodyScale, (held ? 0.46 : 0.42) * bodyScale);
+  mrPenguin.leftWing.rotation.z = inflating
+    ? 1.15 + Math.sin(mrPenguin.phase * 4.5) * 0.06
+    : held
+      ? 0.95 + Math.sin(mrPenguin.phase * 1.5) * 0.08
+      : 0.58 + (walking ? walkCycle * 0.22 : 0.12);
+  mrPenguin.rightWing.rotation.z = inflating
+    ? -1.15 - Math.sin(mrPenguin.phase * 4.5) * 0.06
+    : held
+      ? -0.95 - Math.sin(mrPenguin.phase * 1.5) * 0.08
+      : -0.58 - (walking ? walkCycle * 0.22 : 0.12);
   mrPenguin.leftFoot.position.z = 0.16 + (walking ? walkCycle * 0.075 : 0);
   mrPenguin.rightFoot.position.z = 0.16 - (walking ? walkCycle * 0.075 : 0);
   mrPenguin.blink -= dt;
   const blinkScale = mrPenguin.blink <= 0 ? 0.14 : 1;
+  const eyeWhiteScale = inflating || chasing ? 1.35 : held ? 1.26 : 1.02;
+  const pupilWidth = inflating ? 0.3 : held ? 0.42 : chasing ? 0.5 : 1;
+  const pupilHeight = inflating ? blinkScale * 0.35 : held ? blinkScale * 0.5 : chasing ? blinkScale * 0.7 : blinkScale;
   if (mrPenguin.blink <= -0.12) {
     mrPenguin.blink = 2.2 + Math.random() * 2.4;
   }
-  mrPenguin.leftEye.scale.y = blinkScale;
-  mrPenguin.rightEye.scale.y = blinkScale;
+  mrPenguin.bodyMaterial.color.set(inflating || explosionFlash ? 0xe55353 : chasing ? 0x5f1616 : 0x181b22);
+  mrPenguin.bodyMaterial.emissive.set(inflating || explosionFlash ? 0xa31212 : chasing ? 0x280606 : 0x000000);
+  mrPenguin.bodyMaterial.emissiveIntensity = inflating ? 0.9 : explosionFlash ? 1.35 : chasing ? 0.38 : 0;
+  mrPenguin.bellyMaterial.color.set(inflating || explosionFlash ? 0xffb0b0 : 0xf7fbff);
+  mrPenguin.faceMaterial.color.set(inflating || explosionFlash ? 0xffd6d6 : 0xffffff);
+  mrPenguin.blushMaterial.opacity = inflating || chasing ? 0.28 : 0.82;
+  mrPenguin.leftEyeWhite.scale.set(eyeWhiteScale, eyeWhiteScale, 0.82);
+  mrPenguin.rightEyeWhite.scale.set(eyeWhiteScale, eyeWhiteScale, 0.82);
+  mrPenguin.leftEye.scale.set(pupilWidth, pupilHeight, pupilWidth);
+  mrPenguin.rightEye.scale.set(pupilWidth, pupilHeight, pupilWidth);
+  mrPenguin.beak.scale.set(inflating ? 1.15 : held ? 1.05 : 1, held ? 0.92 : 1, inflating ? 1.28 : held ? 1.16 : 1);
+  mrPenguin.beak.rotation.x = Math.PI / 2 + (inflating ? 0.18 : held ? 0.12 : chasing ? 0.08 : 0);
+}
+
+function spawnPenguinExplosionFx(x, y, z) {
+  for (let i = 0; i < 28; i += 1) {
+    const particle = new THREE.Mesh(
+      new THREE.SphereGeometry(0.08 + Math.random() * 0.08, 8, 8),
+      new THREE.MeshStandardMaterial({
+        color: i % 3 === 0 ? 0xfff3c4 : i % 3 === 1 ? 0xff6b6b : 0x2b1b1b,
+        emissive: i % 3 === 0 ? 0xffc85a : 0x9e1c1c,
+        emissiveIntensity: 0.9,
+        roughness: 0.42,
+      }),
+    );
+    particle.position.set(
+      x + (Math.random() - 0.5) * 0.6,
+      terrainBaseForSphereAt(x, z, PENGUIN_BODY_RADIUS) + Math.max(0, y) + PENGUIN_BODY_RADIUS + 0.35,
+      z + (Math.random() - 0.5) * 0.6,
+    );
+    particle.castShadow = true;
+    scene.add(particle);
+    penguinFx.particles.push({
+      mesh: particle,
+      velocity: new THREE.Vector3(
+        (Math.random() - 0.5) * 7.5,
+        2.2 + Math.random() * 3.8,
+        (Math.random() - 0.5) * 7.5,
+      ),
+      life: 0.7 + Math.random() * 0.4,
+      age: 0,
+    });
+  }
+}
+
+function updatePenguinExplosionFx(dt) {
+  if (penguinFx.particles.length === 0) {
+    return;
+  }
+
+  for (let i = penguinFx.particles.length - 1; i >= 0; i -= 1) {
+    const particle = penguinFx.particles[i];
+    particle.age += dt;
+    if (particle.age >= particle.life) {
+      scene.remove(particle.mesh);
+      particle.mesh.geometry.dispose();
+      particle.mesh.material.dispose();
+      penguinFx.particles.splice(i, 1);
+      continue;
+    }
+
+    particle.velocity.y -= 10 * dt;
+    particle.mesh.position.addScaledVector(particle.velocity, dt);
+    const scale = 1 - particle.age / particle.life;
+    particle.mesh.scale.setScalar(Math.max(0.08, scale));
+    particle.mesh.material.opacity = scale;
+    particle.mesh.material.transparent = true;
+  }
 }
 
 function updateAvatarRolling(avatar) {

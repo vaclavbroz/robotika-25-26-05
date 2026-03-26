@@ -140,6 +140,20 @@ export class PlayerState {
     }
   }
 
+  respawn(position = { x: 0, y: 0, z: 0 }) {
+    this.position.x = Number(position.x) || 0;
+    this.position.y = Number(position.y) || 0;
+    this.position.z = Number(position.z) || 0;
+    this.velocity.x = 0;
+    this.velocity.y = 0;
+    this.velocity.z = 0;
+    this.moveX = 0;
+    this.moveZ = 0;
+    this.jumpRequested = false;
+    this.jumpCooldownRemaining = 0;
+    this.onGround = true;
+  }
+
   toJSON() {
     return {
       playerId: this.playerId,

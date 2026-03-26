@@ -1,6 +1,23 @@
 import { PlayerState } from "./player-state.js";
 import { PenguinState } from "./penguin-state.js";
 
+const TEMPLE_COLLIDERS = [
+  { minX: -10.9, maxX: -9.2, minZ: -7.0, maxZ: 7.0 },
+  { minX: 9.2, maxX: 10.9, minZ: -7.0, maxZ: 7.0 },
+  { minX: -9.0, maxX: 9.0, minZ: -7.0, maxZ: -4.9 },
+  { minX: -9.0, maxX: -7.0, minZ: 4.8, maxZ: 7.0 },
+  { minX: 7.0, maxX: 9.0, minZ: 4.8, maxZ: 7.0 },
+];
+const TEMPLE_FLOORS = [
+  { minX: -14.0, maxX: 14.0, minZ: -11.0, maxZ: 11.0, y: 1.92 },
+  { minX: -11.0, maxX: 11.0, minZ: -8.0, maxZ: 8.0, y: 2.55 },
+  { minX: -7.2, maxX: 7.2, minZ: 8.05, maxZ: 10.75, y: 0.48 },
+  { minX: -8.5, maxX: 8.5, minZ: 6.5, maxZ: 9.2, y: 0.84 },
+  { minX: -9.7, maxX: 9.7, minZ: 4.95, maxZ: 7.65, y: 1.2 },
+  { minX: -10.9, maxX: 10.9, minZ: 3.4, maxZ: 6.1, y: 1.56 },
+];
+const PENGUIN_COLLISION_RADIUS = 0.58;
+
 export class WorldState {
   constructor() {
     this.tick = 0;
@@ -17,7 +34,6 @@ export class WorldState {
   simulateTick(dtSeconds, config) {
     this.incrementTick();
     this.recentCollisions = [];
-    this.penguin.simulateTick(dtSeconds, config);
     const previousPositionsById = new Map();
     for (const player of this.players.values()) {
       previousPositionsById.set(player.playerId, {
@@ -28,6 +44,15 @@ export class WorldState {
       player.simulateTick(dtSeconds, config);
     }
     this.resolvePlayerCollisions(config, previousPositionsById);
+    this.resolveTempleCollisions(config);
+    this.resolveTempleFloors(config);
+    const penguinEvent = this.penguin.simulateTick(dtSeconds, config, this.players);
+    this.resolveTempleCollisionForBody(this.penguin, PENGUIN_COLLISION_RADIUS);
+    this.resolveTempleFloorForBody(this.penguin);
+    if (penguinEvent?.type === "killedPlayer" && typeof penguinEvent.playerId === "string") {
+      this.killPlayer(penguinEvent.playerId);
+      this.penguin.onTargetKilled();
+    }
     return this.tick;
   }
 
@@ -44,6 +69,7 @@ export class WorldState {
   removePlayer(playerId) {
     const player = this.players.get(playerId);
     this.players.delete(playerId);
+    this.penguin.onPlayerRemoved(playerId);
     return player;
   }
 
@@ -57,6 +83,25 @@ export class WorldState {
       players: Array.from(this.players.values()),
       penguin: this.penguin,
     };
+  }
+
+  togglePenguinPickup(playerId) {
+    const player = this.players.get(playerId);
+    return this.penguin.toggleHeldBy(player);
+  }
+
+  angerPenguin(playerId) {
+    const player = this.players.get(playerId);
+    return this.penguin.angerByPlayer(player);
+  }
+
+  killPlayer(playerId) {
+    const player = this.players.get(playerId);
+    if (!player) {
+      return false;
+    }
+    player.respawn({ x: 0, y: 0, z: 0 });
+    return true;
   }
 
   resolvePlayerCollisions(config, previousPositionsById = new Map()) {
@@ -177,6 +222,91 @@ export class WorldState {
       }
     }
   }
+
+  resolveTempleCollisions(config) {
+    const radius = config.playerCollisionRadius ?? 0.75;
+
+    for (const player of this.players.values()) {
+      this.resolveTempleCollisionForBody(player, radius);
+      player.enforceWorldBounds(config);
+      enforceGroundContact(player, config);
+    }
+  }
+
+  resolveTempleFloors(config) {
+    for (const player of this.players.values()) {
+      this.resolveTempleFloorForBody(player);
+    }
+  }
+
+  resolveTempleCollisionForBody(body, radius) {
+    const epsilon = 1e-6;
+
+    for (const collider of TEMPLE_COLLIDERS) {
+      const nearestX = clamp(body.position.x, collider.minX, collider.maxX);
+      const nearestZ = clamp(body.position.z, collider.minZ, collider.maxZ);
+      const dx = body.position.x - nearestX;
+      const dz = body.position.z - nearestZ;
+      const distanceSq = dx * dx + dz * dz;
+
+      if (distanceSq >= radius * radius) {
+        continue;
+      }
+
+      if (distanceSq > epsilon) {
+        const distance = Math.sqrt(distanceSq);
+        const push = radius - distance;
+        body.position.x += (dx / distance) * push;
+        body.position.z += (dz / distance) * push;
+      } else {
+        const left = Math.abs(body.position.x - collider.minX);
+        const right = Math.abs(collider.maxX - body.position.x);
+        const back = Math.abs(body.position.z - collider.minZ);
+        const front = Math.abs(collider.maxZ - body.position.z);
+        const smallest = Math.min(left, right, back, front);
+
+        if (smallest === left) {
+          body.position.x = collider.minX - radius;
+          if (body.velocity?.x > 0) body.velocity.x = 0;
+        } else if (smallest === right) {
+          body.position.x = collider.maxX + radius;
+          if (body.velocity?.x < 0) body.velocity.x = 0;
+        } else if (smallest === back) {
+          body.position.z = collider.minZ - radius;
+          if (body.velocity?.z > 0) body.velocity.z = 0;
+        } else {
+          body.position.z = collider.maxZ + radius;
+          if (body.velocity?.z < 0) body.velocity.z = 0;
+        }
+        continue;
+      }
+
+      if (Math.abs(dx) > Math.abs(dz)) {
+        if (body.velocity && Math.sign(dx) === Math.sign(body.velocity.x) && Math.abs(body.velocity.x) > 0) {
+          body.velocity.x = 0;
+        }
+      } else if (body.velocity && Math.sign(dz) === Math.sign(body.velocity.z) && Math.abs(body.velocity.z) > 0) {
+        body.velocity.z = 0;
+      }
+    }
+  }
+
+  resolveTempleFloorForBody(body) {
+    const floorY = getTempleFloorHeight(body.position.x, body.position.z);
+    if (floorY === null) {
+      return;
+    }
+
+    if (body.position.y <= floorY) {
+      body.position.y = floorY;
+      if (body.velocity?.y < 0) {
+        body.velocity.y = 0;
+      }
+      if ("onGround" in body) {
+        body.onGround = true;
+      }
+    }
+  }
 }
 
 function clamp01(value) {
@@ -184,6 +314,26 @@ function clamp01(value) {
     return 0;
   }
   return Math.max(0, Math.min(1, value));
+}
+
+function clamp(value, min, max) {
+  if (!Number.isFinite(value)) {
+    return min;
+  }
+  return Math.max(min, Math.min(max, value));
+}
+
+function getTempleFloorHeight(x, z) {
+  let floorY = null;
+
+  for (const floor of TEMPLE_FLOORS) {
+    if (x < floor.minX || x > floor.maxX || z < floor.minZ || z > floor.maxZ) {
+      continue;
+    }
+    floorY = floorY === null ? floor.y : Math.max(floorY, floor.y);
+  }
+
+  return floorY;
 }
 
 function enforceGroundContact(player, config) {
