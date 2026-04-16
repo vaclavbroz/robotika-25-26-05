@@ -28,10 +28,11 @@ canvas {
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  font-size: 24px;
-  line-height: 1;
-  opacity: 0.8;
-  text-shadow: 0 0 8px rgba(255, 255, 255, 0.6);
+  width: 28px;
+  height: 28px;
+  opacity: 0.95;
+  image-rendering: pixelated;
+  z-index: 12;
 }
 
 #death-overlay {
@@ -155,6 +156,82 @@ canvas {
   font-size: 16px;
   line-height: 1.4;
   opacity: 0.95;
+}
+
+#settings-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(5, 10, 18, 0.72);
+  backdrop-filter: blur(10px);
+  pointer-events: auto;
+  z-index: 21;
+}
+
+#settings-overlay[hidden] {
+  display: none;
+}
+
+#settings-panel {
+  width: min(540px, calc(100vw - 32px));
+  min-height: 260px;
+  padding: 24px;
+  border-radius: 18px;
+  border: 1px solid rgba(180, 216, 255, 0.34);
+  background: rgba(10, 18, 31, 0.96);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.42);
+  pointer-events: auto;
+}
+
+#settings-panel h2 {
+  margin: 0 0 16px;
+  font-size: 28px;
+}
+
+.settings-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+#settings-home button,
+#crosshair-editor-actions button {
+  width: fit-content;
+  min-width: 140px;
+  padding: 10px 14px;
+  border: 1px solid rgba(160, 206, 255, 0.5);
+  border-radius: 8px;
+  background: rgba(116, 176, 255, 0.22);
+  color: #f4f8ff;
+  font: inherit;
+  cursor: pointer;
+}
+
+#crosshair-editor-text {
+  margin: 0;
+  font-size: 14px;
+  opacity: 0.9;
+}
+
+#crosshair-editor-canvas {
+  width: min(256px, 65vw);
+  height: min(256px, 65vw);
+  border: 1px solid rgba(190, 220, 255, 0.4);
+  border-radius: 12px;
+  background:
+    linear-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+    rgba(4, 9, 16, 0.9);
+  background-size: 16px 16px;
+  image-rendering: pixelated;
+  cursor: crosshair;
+}
+
+#crosshair-editor-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 #help {
@@ -299,4 +376,9 @@ body.mouse-free #help h1 {
 
 body.mouse-free #help p {
   font-size: 13px;
+}
+
+body.settings-open #help,
+body.settings-open #crosshair {
+  display: none;
 }

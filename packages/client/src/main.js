@@ -44,6 +44,11 @@ const PENGUIN_HELD_OFFSET_UP = 0.46;
 const PENGUIN_EXPLOSION_FLASH_SECONDS = 0.28;
 const DEBUG_NET = new URLSearchParams(window.location.search).get("debugNet") === "1";
 const WS_PORT = parsePort(import.meta.env.VITE_WS_PORT, 9005);
+const CROSSHAIR_GRID_SIZE = 7;
+const CROSSHAIR_REFERENCE_X = 3;
+const CROSSHAIR_REFERENCE_Y = 3;
+const METEOR_BODY_RADIUS = 3.4;
+const METEOR_TRAIL_INTERVAL = 0.015;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87c9ff);
@@ -129,6 +134,8 @@ const keys = {
   backward: false,
   left: false,
   right: false,
+  alt: false,
+  altGraph: false,
   shift: false,
   jump: false,
   parachute: false,
@@ -161,6 +168,7 @@ const net = {
   samplesByPlayerId: new Map(),
   playerAvatarsById: new Map(),
   blocksByKey: new Map(),
+  meteorStormEnabled: false,
   penguinState: null,
   penguinSamples: [],
   latestServerTick: 0,
@@ -181,6 +189,23 @@ const penguinFx = {
   particles: [],
 };
 
+const meteorFx = {
+  activeMeteors: [],
+  trailParticles: [],
+  impactParticles: [],
+  seenImpactIds: new Set(),
+  spawnTimer: 0.04,
+};
+
+const settingsState = {
+  open: false,
+  editingCrosshair: false,
+  openAfterPointerUnlock: false,
+  crosshairPixels: createDefaultCrosshairPixels(),
+  drawValue: 1,
+  pointerDrawing: false,
+};
+
 const cameraTarget = new THREE.Vector3();
 const lookDirection = new THREE.Vector3();
 const rollDelta = new THREE.Vector3();
@@ -194,11 +219,20 @@ let hasEverCapturedPointer = false;
 const help = document.getElementById("help");
 const helpTitle = document.getElementById("help-title");
 const helpText = document.getElementById("help-text");
+const crosshairCanvas = document.getElementById("crosshair");
 const deathOverlay = document.getElementById("death-overlay");
 const threatOverlay = document.getElementById("threat-overlay");
 const devOverlay = document.getElementById("dev-overlay");
 const devOverlayTitle = document.getElementById("dev-overlay-title");
 const devOverlayText = document.getElementById("dev-overlay-text");
+const settingsOverlay = document.getElementById("settings-overlay");
+const settingsTitle = document.getElementById("settings-title");
+const settingsHome = document.getElementById("settings-home");
+const editCrosshairButton = document.getElementById("edit-crosshair-btn");
+const crosshairEditor = document.getElementById("crosshair-editor");
+const crosshairEditorCanvas = document.getElementById("crosshair-editor-canvas");
+const crosshairBackButton = document.getElementById("crosshair-back-btn");
+const crosshairClearButton = document.getElementById("crosshair-clear-btn");
 const nickInput = document.getElementById("nick-input");
 const connectButton = document.getElementById("connect-btn");
 const colorInput = document.getElementById("color-input");
@@ -207,6 +241,40 @@ const avatarPreviewCanvas = document.getElementById("avatar-preview-canvas");
 const CLIENT_UPDATE_OVERLAY_DEBOUNCE_MS = 160;
 
 const onKey = (pressed) => (event) => {
+  const target = event.target;
+  const isTypingTarget =
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    target?.isContentEditable === true;
+
+  keys.alt = event.altKey;
+  keys.altGraph = Boolean(event.getModifierState?.("AltGraph") || (event.ctrlKey && event.altKey));
+  if (keys.altGraph || event.code === "AltRight") {
+    keys.parachute = false;
+  }
+
+  const eventKey = typeof event.key === "string" ? event.key.toLowerCase() : "";
+  if (
+    pressed &&
+    (event.code === "KeyZ" || eventKey === "z") &&
+    (event.getModifierState?.("AltGraph") || (event.ctrlKey && event.altKey))
+  ) {
+    event.preventDefault();
+    toggleMeteorStorm();
+    return;
+  }
+
+  if (event.code === "KeyN" && pressed && !isTypingTarget) {
+    event.preventDefault();
+    handleEscapePressed();
+    return;
+  }
+
+  if (settingsState.open) {
+    return;
+  }
+
   switch (event.code) {
     case "KeyW":
       keys.forward = pressed;
@@ -228,9 +296,16 @@ const onKey = (pressed) => (event) => {
     case "ShiftRight":
       keys.shift = pressed;
       break;
+    case "AltLeft":
+    case "AltRight":
+      keys.alt = pressed;
+      if (pressed) {
+        keys.parachute = false;
+      }
+      break;
     case "ControlLeft":
     case "ControlRight":
-      keys.parachute = pressed;
+      keys.parachute = pressed && !keys.altGraph && !keys.alt;
       break;
     case "KeyL":
       if (pressed) togglePointerLock();
@@ -253,7 +328,7 @@ document.addEventListener("keydown", onKey(true));
 document.addEventListener("keyup", onKey(false));
 
 function lockPointer() {
-  if (!net.connected) {
+  if (!net.connected || settingsState.open) {
     return;
   }
   ensureAudioContext();
@@ -292,6 +367,28 @@ if (colorInput) {
 if (patternSelect) {
   patternSelect.addEventListener("change", onAvatarOptionsChanged);
 }
+if (editCrosshairButton) {
+  editCrosshairButton.addEventListener("click", openCrosshairEditor);
+}
+if (crosshairBackButton) {
+  crosshairBackButton.addEventListener("click", showSettingsHome);
+}
+if (crosshairClearButton) {
+  crosshairClearButton.addEventListener("click", () => {
+    settingsState.crosshairPixels = createEmptyCrosshairPixels();
+    persistCrosshairPixels();
+    renderCrosshair();
+    renderCrosshairEditor();
+  });
+}
+if (crosshairEditorCanvas instanceof HTMLCanvasElement) {
+  crosshairEditorCanvas.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+  });
+  crosshairEditorCanvas.addEventListener("mousedown", onCrosshairEditorPointerDown);
+  window.addEventListener("mousemove", onCrosshairEditorPointerMove);
+  window.addEventListener("mouseup", stopCrosshairDrawing);
+}
 
 document.addEventListener("pointerlockchange", () => {
   const locked = document.pointerLockElement === renderer.domElement;
@@ -304,6 +401,11 @@ document.addEventListener("pointerlockchange", () => {
   }
 
   document.body.classList.remove("playing");
+  if (settingsState.openAfterPointerUnlock) {
+    settingsState.openAfterPointerUnlock = false;
+    openSettings();
+    return;
+  }
   if (hasEverCapturedPointer) {
     document.body.classList.add("mouse-free");
     setHelpStatus("Mouse released. Click panel or press L to capture again.", "Mouse Free");
@@ -326,6 +428,10 @@ document.addEventListener("mousemove", (event) => {
 });
 
 renderer.domElement.addEventListener("mousedown", (event) => {
+  if (settingsState.open) {
+    return;
+  }
+
   if (isLocalPlayerDead()) {
     dragLookActive = false;
     return;
@@ -360,19 +466,17 @@ window.addEventListener("mouseup", () => {
 });
 
 window.addEventListener("blur", () => {
-  keys.forward = false;
-  keys.backward = false;
-  keys.left = false;
-  keys.right = false;
-  keys.shift = false;
-  keys.jump = false;
-  keys.parachute = false;
+  resetMovementKeys();
   dragLookActive = false;
   net.jumpQueued = false;
+  keys.alt = false;
+  keys.altGraph = false;
+  stopCrosshairDrawing();
 });
 
 const clock = new THREE.Clock();
 initConnectUi();
+initSettingsUi();
 initDevNotifications();
 
 function animate() {
@@ -384,6 +488,8 @@ function animate() {
   syncRenderedPlayersFromServer();
   updateMrPenguin(dt);
   updatePenguinExplosionFx(dt);
+  updateMeteors(dt);
+  updateMeteorParticles(dt);
   updateNetDebug();
   updateDeathOverlay();
   updateThreatOverlay();
@@ -452,6 +558,9 @@ function connectToServer() {
     net.playersById.clear();
     net.samplesByPlayerId.clear();
     net.blocksByKey.clear();
+    net.meteorStormEnabled = false;
+    clearRenderedMeteors();
+    meteorFx.seenImpactIds.clear();
     clearRenderedBlocks();
     net.penguinState = null;
     net.penguinSamples = [];
@@ -505,6 +614,8 @@ function onServerMessage(message) {
     applyServerPlayerStates(snapshotPlayers, message.snapshot?.tick, { replaceAll: true });
     applyServerBlocks(message.snapshot?.blocks, { replaceAll: true });
     applyServerPenguinState(message.snapshot?.penguin, message.snapshot?.tick, { replaceAll: true });
+    applyMeteorStormState(message.snapshot?.meteorStormEnabled);
+    applyMeteorImpacts(message.snapshot?.meteorImpacts);
     return;
   }
 
@@ -527,6 +638,8 @@ function onServerMessage(message) {
     applyServerPlayerStates(nextPlayers, message.tick, { replaceAll: true });
     applyServerBlocks(message.blocks, { replaceAll: true });
     applyServerPenguinState(message.penguin, message.tick, { replaceAll: true });
+    applyMeteorStormState(message.meteorStormEnabled);
+    applyMeteorImpacts(message.meteorImpacts);
     return;
   }
 
@@ -535,6 +648,8 @@ function onServerMessage(message) {
     applyServerPlayerStates(nextPlayers, message.tick);
     applyServerBlocks(message.blocks);
     applyServerPenguinState(message.penguin, message.tick);
+    applyMeteorStormState(message.meteorStormEnabled);
+    applyMeteorImpacts(message.meteorImpacts);
     return;
   }
 
@@ -543,6 +658,8 @@ function onServerMessage(message) {
     applyServerPlayerStates(nextPlayers, message.tick);
     applyServerBlocks(message.blocks);
     applyServerPenguinState(message.penguin, message.tick);
+    applyMeteorStormState(message.meteorStormEnabled);
+    applyMeteorImpacts(message.meteorImpacts);
     return;
   }
 
@@ -622,6 +739,44 @@ function applyServerBlocks(blocks, options = {}) {
 
   net.blocksByKey = nextBlocksByKey;
   syncRenderedBlocks();
+}
+
+function applyMeteorStormState(enabled) {
+  if (typeof enabled !== "boolean") {
+    return;
+  }
+  if (net.meteorStormEnabled !== enabled) {
+    setHelpStatus(
+      enabled
+        ? "Meteor storm started. AltGr + Z vypne padání meteorů."
+        : "Meteor storm stopped.",
+      "Meteor Storm",
+    );
+  }
+  net.meteorStormEnabled = enabled;
+  if (!enabled) {
+    clearRenderedMeteors();
+  }
+}
+
+function applyMeteorImpacts(impacts) {
+  if (!Array.isArray(impacts) || impacts.length === 0) {
+    return;
+  }
+
+  for (const impact of impacts) {
+    if (!impact || typeof impact.impactId !== "string" || meteorFx.seenImpactIds.has(impact.impactId)) {
+      continue;
+    }
+
+    meteorFx.seenImpactIds.add(impact.impactId);
+    spawnMeteorImpactFx(
+      Number(impact.x) || 0,
+      Number(impact.y) || 0,
+      Number(impact.z) || 0,
+      Number(impact.intensity) || 1,
+    );
+  }
 }
 
 function pushSample(playerId, state, tick, nowMs) {
@@ -737,6 +892,10 @@ function sendInputTicks(frameDt) {
 }
 
 function buildButtonsBitmask() {
+  if (settingsState.open) {
+    return 0;
+  }
+
   let mask = 0;
   if (net.jumpQueued) mask |= INPUT_BUTTON_JUMP;
   if (keys.forward) mask |= INPUT_BUTTON_FORWARD;
@@ -854,6 +1013,19 @@ function tryDestroyBuildBlock(event) {
     }),
   );
   return true;
+}
+
+function toggleMeteorStorm() {
+  if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "toggleMeteorStorm",
+    }),
+  );
 }
 
 function setPointerNdcFromEvent(event) {
@@ -1174,6 +1346,94 @@ function clearRenderedBlocks() {
     buildScene.blockMeshesByKey.delete(key);
   }
   buildScene.interactTargets = buildScene.interactTargets.filter((target) => target.userData.buildKind !== "block");
+}
+
+function updateMeteors(dt) {
+  if (net.meteorStormEnabled) {
+    meteorFx.spawnTimer -= dt;
+    while (meteorFx.spawnTimer <= 0) {
+      meteorFx.spawnTimer += 0.05 + Math.random() * 0.06;
+      spawnLocalMeteor();
+    }
+  }
+
+  for (let i = meteorFx.activeMeteors.length - 1; i >= 0; i -= 1) {
+    const meteor = meteorFx.activeMeteors[i];
+    meteor.position.addScaledVector(meteor.velocity, dt);
+    meteor.mesh.position.copy(meteor.position);
+    meteor.mesh.rotation.x += dt * 5.8;
+    meteor.mesh.rotation.y += dt * 4.1;
+    meteor.trailAccumulator += dt;
+    if (meteor.trailAccumulator >= METEOR_TRAIL_INTERVAL) {
+      meteor.trailAccumulator = 0;
+      spawnMeteorTrailParticle(meteor.position.x, meteor.position.y, meteor.position.z);
+      spawnMeteorTrailParticle(meteor.position.x, meteor.position.y, meteor.position.z);
+      spawnMeteorTrailParticle(meteor.position.x, meteor.position.y, meteor.position.z);
+    }
+
+    const groundY = terrainHeight(meteor.position.x, meteor.position.z);
+    if (meteor.position.y > groundY) {
+      continue;
+    }
+
+    scene.remove(meteor.mesh);
+    disposeMesh(meteor.mesh);
+    meteor.mesh.material.dispose();
+    meteorFx.activeMeteors.splice(i, 1);
+  }
+}
+
+function clearRenderedMeteors() {
+  for (const meteor of meteorFx.activeMeteors) {
+    scene.remove(meteor.mesh);
+    disposeMesh(meteor.mesh);
+    meteor.mesh.material.dispose();
+  }
+  meteorFx.activeMeteors = [];
+}
+
+function spawnLocalMeteor() {
+  const target = pickLocalMeteorTarget();
+  const startY = 68 + Math.random() * 24;
+  const startX = target.x - (Math.random() - 0.5) * 10;
+  const startZ = target.z - (Math.random() - 0.5) * 10;
+  const start = new THREE.Vector3(startX, startY, startZ);
+  const end = new THREE.Vector3(target.x, terrainHeight(target.x, target.z), target.z);
+  const direction = end.clone().sub(start).normalize();
+  const speed = 28 + Math.random() * 7;
+
+  const mesh = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(METEOR_BODY_RADIUS, 1),
+    new THREE.MeshStandardMaterial({
+      color: 0x5b3821,
+      emissive: 0xff7a2f,
+      emissiveIntensity: 1.15,
+      roughness: 0.9,
+      metalness: 0.02,
+    }),
+  );
+  mesh.castShadow = true;
+  mesh.position.copy(start);
+  scene.add(mesh);
+
+  meteorFx.activeMeteors.push({
+    mesh,
+    position: start,
+    velocity: direction.multiplyScalar(speed),
+    trailAccumulator: 0,
+  });
+}
+
+function pickLocalMeteorTarget() {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const x = (Math.random() - 0.5) * 420;
+    const z = (Math.random() - 0.5) * 420;
+    if (x >= -18 && x <= 18 && z >= -15 && z <= 15) {
+      continue;
+    }
+    return { x, z };
+  }
+  return { x: 120, z: 120 };
 }
 
 function disposeMesh(mesh) {
@@ -2009,6 +2269,104 @@ function updatePenguinExplosionFx(dt) {
   }
 }
 
+function spawnMeteorTrailParticle(x, y, z) {
+  const particle = new THREE.Mesh(
+    new THREE.SphereGeometry(0.24 + Math.random() * 0.18, 7, 7),
+    new THREE.MeshStandardMaterial({
+      color: Math.random() > 0.5 ? 0xffd588 : 0xff7b36,
+      emissive: 0xff7a2f,
+      emissiveIntensity: 1.6,
+      roughness: 0.52,
+      transparent: true,
+      opacity: 0.96,
+    }),
+  );
+  particle.position.set(
+    x + (Math.random() - 0.5) * 1.1,
+    y + (Math.random() - 0.5) * 1.1,
+    z + (Math.random() - 0.5) * 1.1,
+  );
+  scene.add(particle);
+  meteorFx.trailParticles.push({
+    mesh: particle,
+    velocity: new THREE.Vector3((Math.random() - 0.5) * 1.8, -1.2 - Math.random() * 2.1, (Math.random() - 0.5) * 1.8),
+    age: 0,
+    life: 0.42 + Math.random() * 0.24,
+  });
+}
+
+function spawnMeteorImpactFx(x, y, z, intensity) {
+  const baseY = terrainHeight(x, z) + y;
+  const count = 60 + Math.round(intensity * 18);
+
+  for (let i = 0; i < count; i += 1) {
+    const hot = i % 3 === 0;
+    const particle = new THREE.Mesh(
+      new THREE.SphereGeometry(hot ? 0.28 : 0.22, 8, 8),
+      new THREE.MeshStandardMaterial({
+        color: hot ? 0xffd37a : 0x4f2f1f,
+        emissive: hot ? 0xff8c3a : 0x2a1208,
+        emissiveIntensity: hot ? 1.6 : 0.55,
+        roughness: 0.58,
+        transparent: true,
+        opacity: 1,
+      }),
+    );
+    particle.position.set(
+      x + (Math.random() - 0.5) * 1.8,
+      baseY + 0.6 + Math.random() * 1.1,
+      z + (Math.random() - 0.5) * 1.8,
+    );
+    particle.castShadow = true;
+    scene.add(particle);
+    meteorFx.impactParticles.push({
+      mesh: particle,
+      velocity: new THREE.Vector3(
+        (Math.random() - 0.5) * (10.5 + intensity * 2.2),
+        5.8 + Math.random() * (7.4 + intensity * 1.2),
+        (Math.random() - 0.5) * (10.5 + intensity * 2.2),
+      ),
+      age: 0,
+      life: 1 + Math.random() * 0.6,
+    });
+  }
+}
+
+function updateMeteorParticles(dt) {
+  updateMeteorParticleSet(meteorFx.trailParticles, dt, {
+    gravity: 1.4,
+    minScale: 0.14,
+  });
+  updateMeteorParticleSet(meteorFx.impactParticles, dt, {
+    gravity: 11.5,
+    minScale: 0.08,
+  });
+}
+
+function updateMeteorParticleSet(particles, dt, options) {
+  if (particles.length === 0) {
+    return;
+  }
+
+  for (let i = particles.length - 1; i >= 0; i -= 1) {
+    const particle = particles[i];
+    particle.age += dt;
+    if (particle.age >= particle.life) {
+      scene.remove(particle.mesh);
+      particle.mesh.geometry.dispose();
+      particle.mesh.material.dispose();
+      particles.splice(i, 1);
+      continue;
+    }
+
+    particle.velocity.y -= options.gravity * dt;
+    particle.mesh.position.addScaledVector(particle.velocity, dt);
+    const scale = Math.max(options.minScale, 1 - particle.age / particle.life);
+    particle.mesh.scale.setScalar(scale);
+    particle.mesh.material.opacity = scale;
+  }
+}
+
 function updateAvatarRolling(avatar) {
   if (!avatar.rollingReady) {
     avatar.rollingReady = true;
@@ -2373,6 +2731,243 @@ function setHelpStatus(text, title = "Click to Play") {
   }
 }
 
+function initSettingsUi() {
+  const savedCrosshair = window.localStorage.getItem("hra.crosshairPixels");
+  if (typeof savedCrosshair === "string") {
+    settingsState.crosshairPixels = parseCrosshairPixels(savedCrosshair);
+  }
+
+  renderCrosshair();
+  renderCrosshairEditor();
+  updateSettingsUi();
+}
+
+function handleEscapePressed() {
+  if (!net.connected) {
+    return;
+  }
+
+  if (settingsState.open) {
+    if (settingsState.editingCrosshair) {
+      showSettingsHome();
+      return;
+    }
+    closeSettings();
+    return;
+  }
+
+  const pointerLocked = document.pointerLockElement === renderer.domElement;
+  if (pointerLocked) {
+    settingsState.openAfterPointerUnlock = true;
+    unlockPointer();
+    return;
+  }
+
+  openSettings();
+}
+
+function openSettings() {
+  settingsState.open = true;
+  resetMovementKeys();
+  dragLookActive = false;
+  updateSettingsUi();
+}
+
+function closeSettings() {
+  settingsState.open = false;
+  settingsState.editingCrosshair = false;
+  settingsState.openAfterPointerUnlock = false;
+  stopCrosshairDrawing();
+  updateSettingsUi();
+  setHelpStatus("Mouse released. Click panel or press L to capture again.", "Mouse Free");
+}
+
+function openCrosshairEditor() {
+  settingsState.editingCrosshair = true;
+  updateSettingsUi();
+  renderCrosshairEditor();
+}
+
+function showSettingsHome() {
+  settingsState.editingCrosshair = false;
+  stopCrosshairDrawing();
+  updateSettingsUi();
+}
+
+function updateSettingsUi() {
+  document.body.classList.toggle("settings-open", settingsState.open);
+
+  if (settingsOverlay) {
+    settingsOverlay.hidden = !settingsState.open;
+  }
+  if (settingsTitle) {
+    settingsTitle.textContent = settingsState.editingCrosshair ? "Edit CrossHair" : "Settings";
+  }
+  if (settingsHome) {
+    settingsHome.hidden = settingsState.editingCrosshair;
+  }
+  if (crosshairEditor) {
+    crosshairEditor.hidden = !settingsState.editingCrosshair;
+  }
+}
+
+function createEmptyCrosshairPixels() {
+  return Array.from({ length: CROSSHAIR_GRID_SIZE * CROSSHAIR_GRID_SIZE }, () => 0);
+}
+
+function createDefaultCrosshairPixels() {
+  const pixels = createEmptyCrosshairPixels();
+  const centerIndex = (CROSSHAIR_REFERENCE_Y * CROSSHAIR_GRID_SIZE) + CROSSHAIR_REFERENCE_X;
+  if (centerIndex >= 0 && centerIndex < pixels.length) {
+    pixels[centerIndex] = 1;
+  }
+  return pixels;
+}
+
+function parseCrosshairPixels(rawValue) {
+  try {
+    const parsed = JSON.parse(rawValue);
+    if (!Array.isArray(parsed) || parsed.length !== CROSSHAIR_GRID_SIZE * CROSSHAIR_GRID_SIZE) {
+      return createDefaultCrosshairPixels();
+    }
+    return parsed.map((value) => (value ? 1 : 0));
+  } catch {
+    return createDefaultCrosshairPixels();
+  }
+}
+
+function persistCrosshairPixels() {
+  window.localStorage.setItem("hra.crosshairPixels", JSON.stringify(settingsState.crosshairPixels));
+}
+
+function renderCrosshair() {
+  if (!(crosshairCanvas instanceof HTMLCanvasElement)) {
+    return;
+  }
+
+  const ctx = crosshairCanvas.getContext("2d");
+  if (!ctx) {
+    return;
+  }
+
+  const { width, height } = crosshairCanvas;
+  ctx.clearRect(0, 0, width, height);
+  const cellSize = Math.floor(Math.min(width, height) / CROSSHAIR_GRID_SIZE);
+  const drawSize = cellSize * CROSSHAIR_GRID_SIZE;
+  const offsetX = Math.floor((width - drawSize) / 2);
+  const offsetY = Math.floor((height - drawSize) / 2);
+
+  ctx.fillStyle = "rgba(255, 255, 255, 0.96)";
+  ctx.shadowColor = "rgba(255, 255, 255, 0.55)";
+  ctx.shadowBlur = 10;
+  for (let y = 0; y < CROSSHAIR_GRID_SIZE; y += 1) {
+    for (let x = 0; x < CROSSHAIR_GRID_SIZE; x += 1) {
+      if (!settingsState.crosshairPixels[(y * CROSSHAIR_GRID_SIZE) + x]) {
+        continue;
+      }
+      ctx.fillRect(offsetX + (x * cellSize), offsetY + (y * cellSize), cellSize, cellSize);
+    }
+  }
+}
+
+function renderCrosshairEditor() {
+  if (!(crosshairEditorCanvas instanceof HTMLCanvasElement)) {
+    return;
+  }
+
+  const ctx = crosshairEditorCanvas.getContext("2d");
+  if (!ctx) {
+    return;
+  }
+
+  const { width, height } = crosshairEditorCanvas;
+  const cellSize = width / CROSSHAIR_GRID_SIZE;
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = "#07101b";
+  ctx.fillRect(0, 0, width, height);
+
+  for (let y = 0; y < CROSSHAIR_GRID_SIZE; y += 1) {
+    for (let x = 0; x < CROSSHAIR_GRID_SIZE; x += 1) {
+      const filled = settingsState.crosshairPixels[(y * CROSSHAIR_GRID_SIZE) + x] === 1;
+      if (filled) {
+        ctx.fillStyle = "#f5fbff";
+        ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+      } else if (x === CROSSHAIR_REFERENCE_X && y === CROSSHAIR_REFERENCE_Y) {
+        ctx.fillStyle = "#39d353";
+        ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+      }
+      ctx.strokeStyle = "rgba(170, 208, 255, 0.18)";
+      ctx.strokeRect(x * cellSize, y * cellSize, cellSize, cellSize);
+    }
+  }
+}
+
+function onCrosshairEditorPointerDown(event) {
+  if (!(crosshairEditorCanvas instanceof HTMLCanvasElement)) {
+    return;
+  }
+
+  if (event.button !== 0 && event.button !== 2) {
+    return;
+  }
+
+  event.preventDefault();
+  settingsState.pointerDrawing = true;
+  settingsState.drawValue = event.button === 2 ? 0 : 1;
+  applyCrosshairEditorPointer(event);
+}
+
+function onCrosshairEditorPointerMove(event) {
+  if (!settingsState.pointerDrawing) {
+    return;
+  }
+  applyCrosshairEditorPointer(event);
+}
+
+function stopCrosshairDrawing() {
+  settingsState.pointerDrawing = false;
+}
+
+function applyCrosshairEditorPointer(event) {
+  if (!(crosshairEditorCanvas instanceof HTMLCanvasElement)) {
+    return;
+  }
+
+  const rect = crosshairEditorCanvas.getBoundingClientRect();
+  if (event.clientX < rect.left || event.clientX >= rect.right || event.clientY < rect.top || event.clientY >= rect.bottom) {
+    return;
+  }
+
+  const x = Math.floor(((event.clientX - rect.left) / rect.width) * CROSSHAIR_GRID_SIZE);
+  const y = Math.floor(((event.clientY - rect.top) / rect.height) * CROSSHAIR_GRID_SIZE);
+  const index = (y * CROSSHAIR_GRID_SIZE) + x;
+  if (index < 0 || index >= settingsState.crosshairPixels.length) {
+    return;
+  }
+
+  if (settingsState.crosshairPixels[index] === settingsState.drawValue) {
+    return;
+  }
+
+  settingsState.crosshairPixels[index] = settingsState.drawValue;
+  persistCrosshairPixels();
+  renderCrosshair();
+  renderCrosshairEditor();
+}
+
+function resetMovementKeys() {
+  keys.forward = false;
+  keys.backward = false;
+  keys.left = false;
+  keys.right = false;
+  keys.alt = false;
+  keys.altGraph = false;
+  keys.shift = false;
+  keys.jump = false;
+  keys.parachute = false;
+  net.jumpQueued = false;
+}
+
 function updateThreatOverlay() {
   if (!threatOverlay) {
     return;
@@ -2432,7 +3027,7 @@ function initConnectUi() {
   renderAvatarPreview(net.avatarColor, net.avatarPattern);
   updateConnectUi();
   setHelpStatus(
-    "Enter nickname and connect. Then click panel or press L to capture mouse. SPACE jumps, SHIFT + SPACE uses jetpack, CTRL opens parachute while falling. Left click breaks blocks, right click places them on build platforms.",
+    "Enter nickname and connect. Then click panel or press L to capture mouse. SPACE jumps, SHIFT + SPACE uses jetpack, CTRL opens parachute while falling. Left click breaks blocks, right click places them on build platforms. N opens settings, AltGr + Z toggles meteor storm.",
     "Ready",
   );
 }

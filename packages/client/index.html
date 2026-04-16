@@ -8,7 +8,7 @@
   </head>
   <body>
     <div id="hud">
-      <div id="crosshair">+</div>
+      <canvas id="crosshair" width="96" height="96" aria-hidden="true"></canvas>
       <div id="death-overlay" hidden>
         <div id="death-text">You Died</div>
       </div>
@@ -19,6 +19,22 @@
         <div id="dev-overlay-panel">
           <h2 id="dev-overlay-title">Updating</h2>
           <p id="dev-overlay-text">Changes are being applied.</p>
+        </div>
+      </div>
+      <div id="settings-overlay" hidden>
+        <div id="settings-panel">
+          <h2 id="settings-title">Settings</h2>
+          <div id="settings-home" class="settings-view">
+            <button id="edit-crosshair-btn" type="button">Edit CrossHair</button>
+          </div>
+          <div id="crosshair-editor" class="settings-view" hidden>
+            <p id="crosshair-editor-text">Nakresli si vlastní crosshair. Levé tlačítko přidává pixel, pravé maže.</p>
+            <canvas id="crosshair-editor-canvas" width="256" height="256"></canvas>
+            <div id="crosshair-editor-actions">
+              <button id="crosshair-back-btn" type="button">Back</button>
+              <button id="crosshair-clear-btn" type="button">Clear</button>
+            </div>
+          </div>
         </div>
       </div>
       <div id="help">

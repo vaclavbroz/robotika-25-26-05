@@ -56,6 +56,7 @@ const socketsByPlayerId = new Map();
 const lastSentPlayerStateById = new Map();
 let lastSentPenguinState = "";
 let lastSentBlocksState = "";
+let lastSentMeteorStormEnabled = false;
 
 const server = createServer((req, res) => {
   if (req.url === "/health") {
@@ -207,12 +208,15 @@ function broadcastReplicationUpdate() {
     }
     lastSentPenguinState = JSON.stringify(snapshot.penguin);
     lastSentBlocksState = JSON.stringify(snapshot.blocks);
+    lastSentMeteorStormEnabled = snapshot.meteorStormEnabled;
     broadcastJson({
       type: "snapshot",
       tick: snapshot.tick,
       players: snapshot.players,
       blocks: snapshot.blocks,
       penguin: snapshot.penguin,
+      meteorStormEnabled: snapshot.meteorStormEnabled,
+      meteorImpacts: snapshot.meteorImpacts,
     });
     return;
   }
@@ -241,7 +245,19 @@ function broadcastReplicationUpdate() {
     lastSentBlocksState = serializedBlocksState;
   }
 
-  if (changedPlayers.length === 0 && !penguinChanged && !blocksChanged) {
+  const meteorStormEnabled = world.meteorStormEnabled === true;
+  const meteorStormChanged = meteorStormEnabled !== lastSentMeteorStormEnabled;
+  if (meteorStormChanged) {
+    lastSentMeteorStormEnabled = meteorStormEnabled;
+  }
+
+  if (
+    changedPlayers.length === 0 &&
+    !penguinChanged &&
+    !blocksChanged &&
+    !meteorStormChanged &&
+    world.recentMeteorImpacts.length === 0
+  ) {
     return;
   }
 
@@ -251,6 +267,8 @@ function broadcastReplicationUpdate() {
     players: changedPlayers,
     blocks: blocksChanged ? blocksState : undefined,
     penguin: penguinState,
+    meteorStormEnabled,
+    meteorImpacts: world.serializeMeteorImpacts(),
   });
 }
 
@@ -384,6 +402,11 @@ function onFrame(connection, opcode, payload) {
 
     if (message.action === "destroyBlock") {
       world.destroyBlock(connection.playerId, message.x, message.y, message.z);
+      return;
+    }
+
+    if (message.action === "toggleMeteorStorm") {
+      world.toggleMeteorStorm();
     }
   }
 }

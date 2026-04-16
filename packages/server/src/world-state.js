@@ -29,6 +29,16 @@ const TEMPLE_FLOORS = [
   { minX: -10.9, maxX: 10.9, minZ: 3.4, maxZ: 6.1, y: 1.56 },
 ];
 const PENGUIN_COLLISION_RADIUS = 0.58;
+const TEMPLE_PROTECTED_BOUNDS = { minX: -18, maxX: 18, minZ: -15, maxZ: 15 };
+const METEOR_SPAWN_HEIGHT_MIN = 54;
+const METEOR_SPAWN_HEIGHT_MAX = 86;
+const METEOR_TARGET_HEIGHT_JITTER = 1.8;
+const METEOR_MIN_INTERVAL_SECONDS = 0.06;
+const METEOR_MAX_INTERVAL_SECONDS = 0.14;
+const METEOR_HORIZONTAL_DRIFT = 4.8;
+const METEOR_VERTICAL_SPEED = 24;
+const METEOR_PLAYER_KILL_RADIUS = 11.5;
+const METEOR_BLOCK_DAMAGE_RADIUS = 10.5;
 
 export class WorldState {
   constructor() {
@@ -38,6 +48,11 @@ export class WorldState {
     this.blocksRevision = 0;
     this.penguin = PenguinState.createInitial();
     this.recentCollisions = [];
+    this.meteorStormEnabled = false;
+    this.meteors = [];
+    this.nextMeteorId = 1;
+    this.meteorSpawnTimer = randomRange(METEOR_MIN_INTERVAL_SECONDS, METEOR_MAX_INTERVAL_SECONDS);
+    this.recentMeteorImpacts = [];
   }
 
   incrementTick() {
@@ -48,6 +63,7 @@ export class WorldState {
   simulateTick(dtSeconds, config) {
     this.incrementTick();
     this.recentCollisions = [];
+    this.recentMeteorImpacts = [];
     const previousPositionsById = new Map();
     for (const player of this.players.values()) {
       previousPositionsById.set(player.playerId, {
@@ -65,6 +81,7 @@ export class WorldState {
     const penguinEvent = this.penguin.simulateTick(dtSeconds, config, this.players);
     this.resolveTempleCollisionForBody(this.penguin, PENGUIN_COLLISION_RADIUS);
     this.resolveTempleFloorForBody(this.penguin);
+    this.simulateMeteors(dtSeconds, config);
     if (penguinEvent?.type === "killedPlayer" && typeof penguinEvent.playerId === "string") {
       this.killPlayer(penguinEvent.playerId, config);
       this.penguin.onTargetKilled();
@@ -99,11 +116,27 @@ export class WorldState {
       players: Array.from(this.players.values()),
       blocks: this.serializeBlocks(),
       penguin: this.penguin,
+      meteorStormEnabled: this.meteorStormEnabled,
+      meteorImpacts: this.serializeMeteorImpacts(),
     };
   }
 
   serializeBlocks() {
     return Array.from(this.blocks.values());
+  }
+
+  serializeMeteorImpacts() {
+    return this.recentMeteorImpacts.map((impact) => ({ ...impact }));
+  }
+
+  toggleMeteorStorm() {
+    this.meteorStormEnabled = !this.meteorStormEnabled;
+    if (this.meteorStormEnabled) {
+      this.meteorSpawnTimer = 0.05;
+    } else {
+      this.meteors = [];
+    }
+    return this.meteorStormEnabled;
   }
 
   togglePenguinPickup(playerId) {
@@ -450,6 +483,102 @@ export class WorldState {
       }
     }
   }
+
+  simulateMeteors(dtSeconds, config) {
+    if (this.meteorStormEnabled) {
+      this.meteorSpawnTimer -= dtSeconds;
+      while (this.meteorSpawnTimer <= 0) {
+        this.spawnMeteor(config);
+        this.meteorSpawnTimer += randomRange(METEOR_MIN_INTERVAL_SECONDS, METEOR_MAX_INTERVAL_SECONDS);
+      }
+    }
+
+    if (this.meteors.length === 0) {
+      return;
+    }
+
+    for (let i = this.meteors.length - 1; i >= 0; i -= 1) {
+      const meteor = this.meteors[i];
+      meteor.position.x += meteor.velocity.x * dtSeconds;
+      meteor.position.y += meteor.velocity.y * dtSeconds;
+      meteor.position.z += meteor.velocity.z * dtSeconds;
+
+      if (meteor.position.y > 0) {
+        continue;
+      }
+
+      this.resolveMeteorImpact(meteor, config);
+      this.meteors.splice(i, 1);
+    }
+  }
+
+  spawnMeteor(config) {
+    const target = pickMeteorTarget(config.worldHalfExtent ?? 248, this.blocks);
+    const spawnHeight = randomRange(METEOR_SPAWN_HEIGHT_MIN, METEOR_SPAWN_HEIGHT_MAX);
+    const startX = target.x - randomRange(-METEOR_HORIZONTAL_DRIFT, METEOR_HORIZONTAL_DRIFT);
+    const startZ = target.z - randomRange(-METEOR_HORIZONTAL_DRIFT, METEOR_HORIZONTAL_DRIFT);
+    const verticalDistance = spawnHeight - target.y;
+    const travelSeconds = Math.max(1.1, verticalDistance / METEOR_VERTICAL_SPEED);
+
+    this.meteors.push({
+      meteorId: `meteor-${this.nextMeteorId}`,
+      position: { x: startX, y: spawnHeight, z: startZ },
+      velocity: {
+        x: (target.x - startX) / travelSeconds,
+        y: -(verticalDistance / travelSeconds),
+        z: (target.z - startZ) / travelSeconds,
+      },
+    });
+    this.nextMeteorId += 1;
+  }
+
+  resolveMeteorImpact(meteor, config) {
+    const impactX = meteor.position.x;
+    const impactY = 0;
+    const impactZ = meteor.position.z;
+
+    for (const player of this.players.values()) {
+      if (player.dead) {
+        continue;
+      }
+
+      const dx = player.position.x - impactX;
+      const dy = player.position.y - impactY;
+      const dz = player.position.z - impactZ;
+      if (Math.hypot(dx, dy, dz) <= METEOR_PLAYER_KILL_RADIUS) {
+        this.killPlayer(player.playerId, config);
+      }
+    }
+
+    let destroyedBlocks = 0;
+    for (const [key, block] of this.blocks) {
+      const dx = block.x - impactX;
+      const dz = block.z - impactZ;
+      if (Math.hypot(dx, dz) > METEOR_BLOCK_DAMAGE_RADIUS) {
+        continue;
+      }
+      this.blocks.delete(key);
+      destroyedBlocks += 1;
+    }
+    if (destroyedBlocks > 0) {
+      this.blocksRevision += 1;
+    }
+
+    const intensity = 1.8 + Math.random() * 1.4;
+    this.recentCollisions.push({
+      x: impactX,
+      y: impactY + 0.6,
+      z: impactZ,
+      intensity,
+    });
+    this.recentMeteorImpacts.push({
+      impactId: `${meteor.meteorId}-impact-${this.tick}`,
+      x: impactX,
+      y: impactY,
+      z: impactZ,
+      intensity,
+    });
+  }
 }
 
 function clamp01(value) {
@@ -584,4 +713,51 @@ function enforceGroundContact(player, config) {
 
   player.onGround = false;
   return false;
+}
+
+function isInsideTempleProtection(x, z) {
+  return (
+    x >= TEMPLE_PROTECTED_BOUNDS.minX &&
+    x <= TEMPLE_PROTECTED_BOUNDS.maxX &&
+    z >= TEMPLE_PROTECTED_BOUNDS.minZ &&
+    z <= TEMPLE_PROTECTED_BOUNDS.maxZ
+  );
+}
+
+function pickMeteorTarget(worldHalfExtent, blocksByKey) {
+  const limit = Math.max(24, worldHalfExtent - 8);
+
+  if (blocksByKey instanceof Map && blocksByKey.size > 0 && Math.random() < 0.75) {
+    const candidates = [];
+    for (const block of blocksByKey.values()) {
+      if (isInsideTempleProtection(block.x, block.z)) {
+        continue;
+      }
+      candidates.push(block);
+    }
+
+    if (candidates.length > 0) {
+      const targetBlock = candidates[Math.floor(Math.random() * candidates.length)];
+      return {
+        x: targetBlock.x + randomRange(-1.6, 1.6),
+        y: 0,
+        z: targetBlock.z + randomRange(-1.6, 1.6),
+      };
+    }
+  }
+
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const x = randomRange(-limit, limit);
+    const z = randomRange(-limit, limit);
+    if (isInsideTempleProtection(x, z)) {
+      continue;
+    }
+    return { x, y: randomRange(0, METEOR_TARGET_HEIGHT_JITTER), z };
+  }
+
+  return { x: limit, y: 0, z: limit };
+}
+
+function randomRange(min, max) {
+  return min + (max - min) * Math.random();
 }
