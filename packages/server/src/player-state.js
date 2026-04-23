@@ -12,6 +12,7 @@ export class PlayerState {
     maxAirborneY,
     dead,
     deadTimerRemaining,
+    movementLockRemaining,
     moveX,
     moveZ,
     yaw,
@@ -30,6 +31,7 @@ export class PlayerState {
     this.maxAirborneY = maxAirborneY;
     this.dead = dead;
     this.deadTimerRemaining = deadTimerRemaining;
+    this.movementLockRemaining = Number.isFinite(movementLockRemaining) ? movementLockRemaining : 0;
     this.moveX = moveX;
     this.moveZ = moveZ;
     this.yaw = yaw;
@@ -54,6 +56,7 @@ export class PlayerState {
       maxAirborneY: 0,
       dead: false,
       deadTimerRemaining: 0,
+      movementLockRemaining: 0,
       moveX: 0,
       moveZ: 0,
       yaw: 0,
@@ -93,6 +96,14 @@ export class PlayerState {
 
     this.yaw = normalizeAngle(input.yaw);
     this.pitch = clamp(input.pitch, -Math.PI / 2, Math.PI / 2);
+    if (this.movementLockRemaining > 0) {
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.jumpRequested = false;
+      this.jetpackActive = false;
+      this.parachuteActive = false;
+      return;
+    }
     const localX = clamp(input.moveX, -1, 1);
     const localZ = clamp(input.moveZ, -1, 1);
     const normalized = normalizeStick(localX, localZ);
@@ -111,6 +122,7 @@ export class PlayerState {
 
   simulateTick(dtSeconds, config) {
     if (this.dead) {
+      this.movementLockRemaining = 0;
       this.moveX = 0;
       this.moveZ = 0;
       this.jumpRequested = false;
@@ -124,6 +136,12 @@ export class PlayerState {
         this.respawn(config.respawnPosition ?? { x: 0, y: 0, z: 0 });
       }
       return;
+    }
+
+    this.movementLockRemaining = Math.max(0, this.movementLockRemaining - dtSeconds);
+    if (this.movementLockRemaining > 0) {
+      this.velocity.x = 0;
+      this.velocity.z = 0;
     }
 
     if (this.onGround) {
@@ -200,7 +218,15 @@ export class PlayerState {
     this.maxAirborneY = this.position.y;
     this.dead = false;
     this.deadTimerRemaining = 0;
+    this.movementLockRemaining = 0;
     this.onGround = true;
+  }
+
+  lockMovement(seconds) {
+    if (seconds <= 0 || !Number.isFinite(seconds)) {
+      return;
+    }
+    this.movementLockRemaining = Math.max(this.movementLockRemaining, seconds);
   }
 
   kill(config) {
@@ -220,6 +246,7 @@ export class PlayerState {
     this.onGround = true;
     this.dead = true;
     this.deadTimerRemaining = config.deathDurationSeconds;
+    this.movementLockRemaining = 0;
     return true;
   }
 

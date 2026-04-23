@@ -261,7 +261,7 @@ const onKey = (pressed) => (event) => {
     (event.getModifierState?.("AltGraph") || (event.ctrlKey && event.altKey))
   ) {
     event.preventDefault();
-    toggleMeteorStorm();
+    requestMeteorStrike();
     return;
   }
 
@@ -748,7 +748,7 @@ function applyMeteorStormState(enabled) {
   if (net.meteorStormEnabled !== enabled) {
     setHelpStatus(
       enabled
-        ? "Meteor storm started. AltGr + Z vypne padání meteorů."
+        ? "Meteor storm started."
         : "Meteor storm stopped.",
       "Meteor Storm",
     );
@@ -875,6 +875,11 @@ function sendInputTicks(frameDt) {
   net.inputAccumulator += frameDt;
   while (net.inputAccumulator >= INPUT_SEND_DT) {
     net.inputAccumulator -= INPUT_SEND_DT;
+    if (isLocalMeteorStrikeActive()) {
+      net.jumpQueued = false;
+      continue;
+    }
+
     const buttonsBitmask = buildButtonsBitmask();
     net.inputSeq += 1;
     net.socket.send(
@@ -893,6 +898,10 @@ function sendInputTicks(frameDt) {
 
 function buildButtonsBitmask() {
   if (settingsState.open) {
+    return 0;
+  }
+
+  if (isLocalMeteorStrikeActive()) {
     return 0;
   }
 
@@ -1024,6 +1033,50 @@ function toggleMeteorStorm() {
     JSON.stringify({
       type: "interact",
       action: "toggleMeteorStorm",
+    }),
+  );
+}
+
+function isLocalMeteorStrikeActive() {
+  const selfState = net.playerId ? net.playersById.get(net.playerId) : null;
+  return (
+    Boolean(selfState) &&
+    typeof selfState.movementLockRemaining === "number" &&
+    selfState.movementLockRemaining > 0
+  );
+}
+
+function requestMeteorStrike() {
+  if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN || !net.playerId) {
+    return;
+  }
+
+  if (isLocalMeteorStrikeActive()) {
+    return;
+  }
+
+  const playerState = net.playersById.get(net.playerId);
+  const position = playerState?.position;
+  if (!position || !Number.isFinite(Number(position.x)) || !Number.isFinite(Number(position.z))) {
+    return;
+  }
+
+  keys.forward = false;
+  keys.backward = false;
+  keys.left = false;
+  keys.right = false;
+  keys.shift = false;
+  keys.jump = false;
+  keys.parachute = false;
+  keys.alt = false;
+  keys.altGraph = false;
+  net.jumpQueued = false;
+  setHelpStatus("Meteor strike requested.");
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "summonMeteorStrike",
     }),
   );
 }
@@ -1376,6 +1429,10 @@ function updateMeteors(dt) {
       continue;
     }
 
+    const impactX = Number.isFinite(meteor.impactX) ? meteor.impactX : meteor.position.x;
+    const impactZ = Number.isFinite(meteor.impactZ) ? meteor.impactZ : meteor.position.z;
+    spawnMeteorImpactFx(impactX, terrainHeight(impactX, impactZ), impactZ, 2);
+
     scene.remove(meteor.mesh);
     disposeMesh(meteor.mesh);
     meteor.mesh.material.dispose();
@@ -1392,13 +1449,16 @@ function clearRenderedMeteors() {
   meteorFx.activeMeteors = [];
 }
 
-function spawnLocalMeteor() {
-  const target = pickLocalMeteorTarget();
+function spawnLocalMeteor(target = null, options = {}) {
+  const isLocalTarget = options.localTarget === true;
+  const explicitTarget = target && Number.isFinite(target.x) && Number.isFinite(target.z)
+    ? { x: target.x, z: target.z }
+    : pickLocalMeteorTarget();
   const startY = 68 + Math.random() * 24;
-  const startX = target.x - (Math.random() - 0.5) * 10;
-  const startZ = target.z - (Math.random() - 0.5) * 10;
+  const startX = explicitTarget.x - (isLocalTarget ? (Math.random() - 0.5) * 2.2 : (Math.random() - 0.5) * 10);
+  const startZ = explicitTarget.z - (isLocalTarget ? (Math.random() - 0.5) * 2.2 : (Math.random() - 0.5) * 10);
   const start = new THREE.Vector3(startX, startY, startZ);
-  const end = new THREE.Vector3(target.x, terrainHeight(target.x, target.z), target.z);
+  const end = new THREE.Vector3(explicitTarget.x, terrainHeight(explicitTarget.x, explicitTarget.z), explicitTarget.z);
   const direction = end.clone().sub(start).normalize();
   const speed = 28 + Math.random() * 7;
 
@@ -1421,6 +1481,9 @@ function spawnLocalMeteor() {
     position: start,
     velocity: direction.multiplyScalar(speed),
     trailAccumulator: 0,
+    localTarget: isLocalTarget,
+    impactX: explicitTarget.x,
+    impactZ: explicitTarget.z,
   });
 }
 
@@ -3027,7 +3090,7 @@ function initConnectUi() {
   renderAvatarPreview(net.avatarColor, net.avatarPattern);
   updateConnectUi();
   setHelpStatus(
-    "Enter nickname and connect. Then click panel or press L to capture mouse. SPACE jumps, SHIFT + SPACE uses jetpack, CTRL opens parachute while falling. Left click breaks blocks, right click places them on build platforms. N opens settings, AltGr + Z toggles meteor storm.",
+    "Enter nickname and connect. Then click panel or press L to capture mouse. SPACE jumps, SHIFT + SPACE uses jetpack, CTRL opens parachute while falling. Left click breaks blocks, right click places them on build platforms. N opens settings, AltGr + Z calls a meteor on your position.",
     "Ready",
   );
 }

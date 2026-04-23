@@ -57,6 +57,7 @@ const lastSentPlayerStateById = new Map();
 let lastSentPenguinState = "";
 let lastSentBlocksState = "";
 let lastSentMeteorStormEnabled = false;
+let lastSentWeather = "";
 
 const server = createServer((req, res) => {
   if (req.url === "/health") {
@@ -209,6 +210,7 @@ function broadcastReplicationUpdate() {
     lastSentPenguinState = JSON.stringify(snapshot.penguin);
     lastSentBlocksState = JSON.stringify(snapshot.blocks);
     lastSentMeteorStormEnabled = snapshot.meteorStormEnabled;
+    lastSentWeather = snapshot.weather ?? "";
     broadcastJson({
       type: "snapshot",
       tick: snapshot.tick,
@@ -216,6 +218,7 @@ function broadcastReplicationUpdate() {
       blocks: snapshot.blocks,
       penguin: snapshot.penguin,
       meteorStormEnabled: snapshot.meteorStormEnabled,
+      weather: snapshot.weather,
       meteorImpacts: snapshot.meteorImpacts,
     });
     return;
@@ -251,11 +254,18 @@ function broadcastReplicationUpdate() {
     lastSentMeteorStormEnabled = meteorStormEnabled;
   }
 
+  const weather = typeof world.weather === "string" ? world.weather : "";
+  const weatherChanged = weather !== lastSentWeather;
+  if (weatherChanged) {
+    lastSentWeather = weather;
+  }
+
   if (
     changedPlayers.length === 0 &&
     !penguinChanged &&
     !blocksChanged &&
     !meteorStormChanged &&
+    !weatherChanged &&
     world.recentMeteorImpacts.length === 0
   ) {
     return;
@@ -267,6 +277,7 @@ function broadcastReplicationUpdate() {
     players: changedPlayers,
     blocks: blocksChanged ? blocksState : undefined,
     penguin: penguinState,
+    weather,
     meteorStormEnabled,
     meteorImpacts: world.serializeMeteorImpacts(),
   });
@@ -407,6 +418,11 @@ function onFrame(connection, opcode, payload) {
 
     if (message.action === "toggleMeteorStorm") {
       world.toggleMeteorStorm();
+      return;
+    }
+
+    if (message.action === "summonMeteorStrike") {
+      world.summonMeteorStrikeForPlayer(connection.playerId, SIMULATION_CONFIG);
     }
   }
 }

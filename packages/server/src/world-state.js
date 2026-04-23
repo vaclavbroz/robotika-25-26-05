@@ -39,6 +39,29 @@ const METEOR_HORIZONTAL_DRIFT = 4.8;
 const METEOR_VERTICAL_SPEED = 24;
 const METEOR_PLAYER_KILL_RADIUS = 11.5;
 const METEOR_BLOCK_DAMAGE_RADIUS = 10.5;
+const METEOR_STRIKE_HORIZONTAL_JITTER = 1.5;
+const METEOR_STRIKE_LOCK_SECONDS = 3.0;
+const WEATHER_UPDATE_INTERVAL_SECONDS = 600;
+const WEATHER_STATE_CLEAR = "clear";
+const WEATHER_STATE_RAIN = "rain";
+const WEATHER_STATE_SNOW = "snow";
+const WEATHER_TRANSITIONS = {
+  [WEATHER_STATE_CLEAR]: [
+    [WEATHER_STATE_RAIN, 0.35],
+    [WEATHER_STATE_SNOW, 0.1],
+    [WEATHER_STATE_CLEAR, 0.55],
+  ],
+  [WEATHER_STATE_RAIN]: [
+    [WEATHER_STATE_CLEAR, 0.4],
+    [WEATHER_STATE_SNOW, 0.15],
+    [WEATHER_STATE_RAIN, 0.45],
+  ],
+  [WEATHER_STATE_SNOW]: [
+    [WEATHER_STATE_CLEAR, 0.5],
+    [WEATHER_STATE_RAIN, 0.35],
+    [WEATHER_STATE_SNOW, 0.15],
+  ],
+};
 
 export class WorldState {
   constructor() {
@@ -53,6 +76,8 @@ export class WorldState {
     this.nextMeteorId = 1;
     this.meteorSpawnTimer = randomRange(METEOR_MIN_INTERVAL_SECONDS, METEOR_MAX_INTERVAL_SECONDS);
     this.recentMeteorImpacts = [];
+    this.weather = WEATHER_STATE_CLEAR;
+    this.weatherUpdateTimer = WEATHER_UPDATE_INTERVAL_SECONDS;
   }
 
   incrementTick() {
@@ -64,6 +89,7 @@ export class WorldState {
     this.incrementTick();
     this.recentCollisions = [];
     this.recentMeteorImpacts = [];
+    this.simulateWeather(dtSeconds);
     const previousPositionsById = new Map();
     for (const player of this.players.values()) {
       previousPositionsById.set(player.playerId, {
@@ -117,8 +143,17 @@ export class WorldState {
       blocks: this.serializeBlocks(),
       penguin: this.penguin,
       meteorStormEnabled: this.meteorStormEnabled,
+      weather: this.weather,
       meteorImpacts: this.serializeMeteorImpacts(),
     };
+  }
+
+  simulateWeather(dtSeconds) {
+    this.weatherUpdateTimer -= dtSeconds;
+    while (this.weatherUpdateTimer <= 0) {
+      this.weatherUpdateTimer += WEATHER_UPDATE_INTERVAL_SECONDS;
+      this.weather = nextWeatherState(this.weather);
+    }
   }
 
   serializeBlocks() {
@@ -137,6 +172,29 @@ export class WorldState {
       this.meteors = [];
     }
     return this.meteorStormEnabled;
+  }
+
+  summonMeteorStrikeForPlayer(playerId, config) {
+    const player = this.getPlayer(playerId);
+    if (!player || player.dead) {
+      return false;
+    }
+    if (player.movementLockRemaining > 0) {
+      return false;
+    }
+
+    const targetX = player.position.x + randomRange(-METEOR_STRIKE_HORIZONTAL_JITTER, METEOR_STRIKE_HORIZONTAL_JITTER);
+    const targetZ = player.position.z + randomRange(-METEOR_STRIKE_HORIZONTAL_JITTER, METEOR_STRIKE_HORIZONTAL_JITTER);
+    this.spawnMeteor(config, {
+      x: targetX,
+      y: 0,
+      z: targetZ,
+    }, {
+      forceTarget: true,
+      targetedPlayerId: playerId,
+    });
+    player.lockMovement(METEOR_STRIKE_LOCK_SECONDS);
+    return true;
   }
 
   togglePenguinPickup(playerId) {
@@ -512,22 +570,27 @@ export class WorldState {
     }
   }
 
-  spawnMeteor(config) {
-    const target = pickMeteorTarget(config.worldHalfExtent ?? 248, this.blocks);
+  spawnMeteor(config, target = null, options = {}) {
+    const forceTarget = options.forceTarget === true;
+    const nextTarget = forceTarget && target
+      ? target
+      : pickMeteorTarget(config.worldHalfExtent ?? 248, this.blocks);
     const spawnHeight = randomRange(METEOR_SPAWN_HEIGHT_MIN, METEOR_SPAWN_HEIGHT_MAX);
-    const startX = target.x - randomRange(-METEOR_HORIZONTAL_DRIFT, METEOR_HORIZONTAL_DRIFT);
-    const startZ = target.z - randomRange(-METEOR_HORIZONTAL_DRIFT, METEOR_HORIZONTAL_DRIFT);
-    const verticalDistance = spawnHeight - target.y;
+    const startX = nextTarget.x - randomRange(-METEOR_HORIZONTAL_DRIFT, METEOR_HORIZONTAL_DRIFT);
+    const startZ = nextTarget.z - randomRange(-METEOR_HORIZONTAL_DRIFT, METEOR_HORIZONTAL_DRIFT);
+    const targetHeight = nextTarget.y + randomRange(-METEOR_TARGET_HEIGHT_JITTER, METEOR_TARGET_HEIGHT_JITTER);
+    const verticalDistance = spawnHeight - targetHeight;
     const travelSeconds = Math.max(1.1, verticalDistance / METEOR_VERTICAL_SPEED);
 
     this.meteors.push({
       meteorId: `meteor-${this.nextMeteorId}`,
       position: { x: startX, y: spawnHeight, z: startZ },
       velocity: {
-        x: (target.x - startX) / travelSeconds,
+        x: (nextTarget.x - startX) / travelSeconds,
         y: -(verticalDistance / travelSeconds),
-        z: (target.z - startZ) / travelSeconds,
+        z: (nextTarget.z - startZ) / travelSeconds,
       },
+      targetedPlayerId: options.targetedPlayerId,
     });
     this.nextMeteorId += 1;
   }
@@ -539,6 +602,12 @@ export class WorldState {
 
     for (const player of this.players.values()) {
       if (player.dead) {
+        continue;
+      }
+      if (
+        typeof meteor.targetedPlayerId === "string" &&
+        meteor.targetedPlayerId !== player.playerId
+      ) {
         continue;
       }
 
@@ -579,6 +648,24 @@ export class WorldState {
       intensity,
     });
   }
+}
+
+function nextWeatherState(currentState) {
+  const transitions = WEATHER_TRANSITIONS[currentState];
+  if (!Array.isArray(transitions) || transitions.length === 0) {
+    return WEATHER_STATE_CLEAR;
+  }
+
+  const roll = Math.random();
+  let cumulative = 0;
+  for (const [weather, weight] of transitions) {
+    cumulative += weight;
+    if (roll <= cumulative) {
+      return weather;
+    }
+  }
+
+  return transitions[transitions.length - 1][0];
 }
 
 function clamp01(value) {
