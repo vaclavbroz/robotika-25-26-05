@@ -35,6 +35,38 @@ canvas {
   z-index: 12;
 }
 
+#weather-chip {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 132px;
+  padding: 10px 12px;
+  border: 1px solid rgba(215, 236, 255, 0.28);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(7, 18, 32, 0.84), rgba(14, 28, 46, 0.72));
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2);
+  backdrop-filter: blur(10px);
+  color: #eef6ff;
+  z-index: 13;
+}
+
+#weather-chip-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  opacity: 0.72;
+}
+
+#weather-chip-value {
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
 #death-overlay {
   position: absolute;
   inset: 0;
@@ -255,6 +287,16 @@ canvas {
 #help p {
   margin: 0;
   opacity: 0.9;
+}
+
+body.weather-rain #weather-chip {
+  border-color: rgba(150, 205, 255, 0.42);
+  background: linear-gradient(180deg, rgba(8, 20, 38, 0.9), rgba(12, 30, 52, 0.76));
+}
+
+body.weather-snow #weather-chip {
+  border-color: rgba(229, 242, 255, 0.48);
+  background: linear-gradient(180deg, rgba(18, 28, 42, 0.88), rgba(29, 43, 60, 0.76));
 }
 
 #connect-panel {

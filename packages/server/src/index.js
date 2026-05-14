@@ -49,11 +49,43 @@ const DEV_AUTO_RESTART = process.env.DEV_AUTO_RESTART === "1";
 const DEV_RESTART_NOTICE_MS = Number(process.env.DEV_RESTART_NOTICE_MS || 1400);
 const DEV_RESTART_SHUTDOWN_GRACE_MS = 250;
 const QUIET_STARTUP_LOGS = process.env.QUIET_STARTUP_LOGS === "1";
+const TEMPLE_BOT_ID = "bot-temple-guard";
+const TEMPLE_BOT_POSITION = Object.freeze({ x: 0, y: 0, z: 11.6 });
+const TEMPLE_BOT_AVATAR = Object.freeze({ color: "#000000", pattern: "none" });
+const PILOT_BOT_ID = "bot-pilot-random";
+const PILOT_BOT_NAME = "pilot";
+const PILOT_BOT_PATTERNS = Object.freeze(["stripes", "checker"]);
+const PILOT_BOT_SPAWN_RADIUS_MIN = 24;
+const PILOT_BOT_SPAWN_RADIUS_MAX = 65;
+const PILOT_BOT_PATROL_RADIUS_MIN = 24;
+const PILOT_BOT_PATROL_RADIUS_MAX = 70;
+const PILOT_BOT_DIRECTION_EPSILON = 0.45;
+const PILOT_BOT_TURN_CHANCE = 0.018;
+const PILOT_BOT_TARGET_JITTER_DEG = Math.PI * 0.12;
+const PILOT_BOT_MIN_STRIDE = 0.22;
+const PILOT_BOT_MAX_STRIDE = 0.4;
+const PILOT_BOT_MIN_SCALE = 0.1;
+const PILOT_BOT_MAX_SCALE = 10;
+const PILOT_BOT_MOUNT_DURATION_TICKS = TICK_HZ * 60;
+const PILOT_BOT_PLAYER_SCAN_INTERVAL_TICKS = TICK_HZ * 60 * 3;
+const PILOT_BOT_TARGET_TTL_MIN_TICKS = 130;
+const PILOT_BOT_TARGET_TTL_MAX_TICKS = 220;
 
 const world = new WorldState();
-
 const socketsByPlayerId = new Map();
 const lastSentPlayerStateById = new Map();
+const pilotBotState = {
+  targetX: 0,
+  targetZ: 0,
+  ticksUntilTargetChange: 0,
+  ticksUntilPlayerScan: 0,
+  followPlayerId: null,
+  mountedTicksRemaining: 0,
+  orbitAngle: Math.random() * Math.PI * 2,
+  orbitRadius: (PILOT_BOT_PATROL_RADIUS_MIN + PILOT_BOT_PATROL_RADIUS_MAX) / 2,
+};
+spawnTempleBot();
+spawnPilotBot();
 let lastSentPenguinState = "";
 let lastSentBlocksState = "";
 let lastSentMeteorStormEnabled = false;
@@ -97,7 +129,9 @@ server.on("upgrade", (req, socket) => {
 startServer();
 
 const simulationTimer = setInterval(() => {
+  updatePilotBot();
   world.simulateTick(SIM_DT_SECONDS, SIMULATION_CONFIG);
+  enforceTempleBotState();
   broadcastReplicationUpdate();
   broadcastCollisionEvents();
 }, tickMs);
@@ -175,6 +209,322 @@ function initPlayerSession(connection) {
   );
 
   console.log(`[server] connected playerId=${playerId} players=${world.getPlayerCount()}`);
+}
+
+function spawnTempleBot() {
+  const existingBot = world.getPlayer(TEMPLE_BOT_ID);
+  if (!existingBot) {
+    const createdBot = world.createPlayer(TEMPLE_BOT_ID);
+    createdBot.setName("");
+    createdBot.setAvatar(TEMPLE_BOT_AVATAR);
+    createdBot.respawn(TEMPLE_BOT_POSITION);
+    createdBot.onGround = true;
+    return createdBot;
+  }
+
+  if (existingBot.dead) {
+    existingBot.respawn(TEMPLE_BOT_POSITION);
+    existingBot.onGround = true;
+  }
+  return existingBot;
+}
+
+function spawnPilotBot() {
+  const existingBot = world.getPlayer(PILOT_BOT_ID);
+  if (!existingBot) {
+    const createdBot = world.createPlayer(PILOT_BOT_ID);
+    createdBot.setName(PILOT_BOT_NAME);
+    createdBot.setAvatar(makeRandomPilotBotAvatar());
+    createdBot.setScale(randomPilotBotScale());
+    createdBot.respawn(pickPilotBotSpawnPosition());
+    createdBot.onGround = true;
+    pilotBotState.followPlayerId = null;
+    pilotBotState.ticksUntilPlayerScan = 0;
+    pilotBotState.mountedTicksRemaining = 0;
+    assignPilotBotTarget(createdBot);
+    return createdBot;
+  }
+
+  if (existingBot.name !== PILOT_BOT_NAME) {
+    existingBot.setName(PILOT_BOT_NAME);
+  }
+  return existingBot;
+}
+
+function updatePilotBot() {
+  const pilotBot = world.getPlayer(PILOT_BOT_ID);
+  if (!pilotBot) {
+    spawnPilotBot();
+    return;
+  }
+
+  if (pilotBot.dead) {
+    pilotBot.setAvatar(makeRandomPilotBotAvatar());
+    pilotBot.setName(PILOT_BOT_NAME);
+    pilotBot.setScale(randomPilotBotScale());
+    pilotBot.respawn(pickPilotBotSpawnPosition());
+    pilotBot.onGround = true;
+    pilotBotState.followPlayerId = null;
+    pilotBotState.ticksUntilPlayerScan = 0;
+    pilotBotState.mountedTicksRemaining = 0;
+    assignPilotBotTarget(pilotBot);
+    return;
+  }
+
+  if (pilotBot.name !== PILOT_BOT_NAME) {
+    pilotBot.setName(PILOT_BOT_NAME);
+  }
+
+  if (
+    !isValidPilotBotColor(pilotBot.avatar?.color) ||
+    !isValidPilotBotPattern(pilotBot.avatar?.pattern)
+  ) {
+    pilotBot.setAvatar(makeRandomPilotBotAvatar());
+    pilotBotState.followPlayerId = null;
+    pilotBotState.mountedTicksRemaining = 0;
+    assignPilotBotTarget(pilotBot);
+  }
+
+  if (pilotBot.mountedOnPlayerId) {
+    pilotBotState.mountedTicksRemaining -= 1;
+    if (pilotBotState.mountedTicksRemaining <= 0) {
+      world.dismountPlayer(pilotBot.playerId);
+      pilotBotState.followPlayerId = null;
+      pilotBotState.mountedTicksRemaining = 0;
+      pilotBotState.ticksUntilPlayerScan = PILOT_BOT_PLAYER_SCAN_INTERVAL_TICKS;
+      assignPilotBotTarget(pilotBot);
+      return;
+    }
+    pilotBot.moveX = 0;
+    pilotBot.moveZ = 0;
+    pilotBot.jumpRequested = false;
+    pilotBot.jetpackActive = false;
+    pilotBot.parachuteActive = false;
+    pilotBotState.followPlayerId = pilotBot.mountedOnPlayerId;
+    return;
+  }
+
+  if (pilotBotState.mountedTicksRemaining > 0) {
+    pilotBotState.followPlayerId = null;
+    pilotBotState.mountedTicksRemaining = 0;
+    pilotBotState.ticksUntilPlayerScan = PILOT_BOT_PLAYER_SCAN_INTERVAL_TICKS;
+    assignPilotBotTarget(pilotBot);
+  }
+
+  if (pilotBotState.ticksUntilPlayerScan > 0) {
+    pilotBotState.ticksUntilPlayerScan -= 1;
+  } else if (!pilotBotState.followPlayerId) {
+    pilotBotState.followPlayerId = findNearestRealPlayerForPilotBot(pilotBot)?.playerId ?? null;
+  }
+
+  if (pilotBotState.followPlayerId) {
+    const targetPlayer = world.getPlayer(pilotBotState.followPlayerId);
+    if (!targetPlayer || targetPlayer.dead || !socketsByPlayerId.has(targetPlayer.playerId)) {
+      pilotBotState.followPlayerId = null;
+      assignPilotBotTarget(pilotBot);
+    } else if (movePilotBotTowardPlayer(pilotBot, targetPlayer)) {
+      return;
+    }
+  }
+
+  if (
+    pilotBotState.ticksUntilTargetChange <= 0 ||
+    Math.random() < PILOT_BOT_TURN_CHANCE
+  ) {
+    assignPilotBotTarget(pilotBot);
+  }
+
+  pilotBotState.ticksUntilTargetChange -= 1;
+
+  movePilotBotTowardTarget(pilotBot);
+}
+
+function movePilotBotTowardTarget(pilotBot) {
+  const targetX = pilotBotState.targetX;
+  const targetZ = pilotBotState.targetZ;
+  const dx = targetX - pilotBot.position.x;
+  const dz = targetZ - pilotBot.position.z;
+  const distance = Math.hypot(dx, dz);
+
+  if (!Number.isFinite(dx) || !Number.isFinite(dz) || distance < PILOT_BOT_DIRECTION_EPSILON) {
+    assignPilotBotTarget(pilotBot);
+    pilotBot.moveX = 0;
+    pilotBot.moveZ = 0;
+    return;
+  }
+
+  const normalizedX = dx / distance;
+  const normalizedZ = dz / distance;
+  const stride = PILOT_BOT_MIN_STRIDE + Math.random() * (PILOT_BOT_MAX_STRIDE - PILOT_BOT_MIN_STRIDE);
+  pilotBot.moveX = normalizedX * stride;
+  pilotBot.moveZ = normalizedZ * stride;
+  pilotBot.moveX = clampPilotMovement(pilotBot.moveX);
+  pilotBot.moveZ = clampPilotMovement(pilotBot.moveZ);
+  pilotBot.jumpRequested = false;
+  pilotBot.jetpackActive = false;
+  pilotBot.parachuteActive = false;
+  pilotBot.yaw = Math.atan2(normalizedX, -normalizedZ);
+}
+
+function movePilotBotTowardPlayer(pilotBot, targetPlayer) {
+  if (world.sitOnPlayer(pilotBot.playerId, targetPlayer.playerId)) {
+    pilotBotState.followPlayerId = targetPlayer.playerId;
+    pilotBotState.mountedTicksRemaining = PILOT_BOT_MOUNT_DURATION_TICKS;
+    return true;
+  }
+
+  const dx = targetPlayer.position.x - pilotBot.position.x;
+  const dz = targetPlayer.position.z - pilotBot.position.z;
+  const distance = Math.hypot(dx, dz);
+  if (!Number.isFinite(dx) || !Number.isFinite(dz) || distance < PILOT_BOT_DIRECTION_EPSILON) {
+    pilotBot.moveX = 0;
+    pilotBot.moveZ = 0;
+    return true;
+  }
+
+  const normalizedX = dx / distance;
+  const normalizedZ = dz / distance;
+  const stride = PILOT_BOT_MIN_STRIDE + Math.random() * (PILOT_BOT_MAX_STRIDE - PILOT_BOT_MIN_STRIDE);
+  pilotBot.moveX = clampPilotMovement(normalizedX * stride);
+  pilotBot.moveZ = clampPilotMovement(normalizedZ * stride);
+  pilotBot.jumpRequested = false;
+  pilotBot.jetpackActive = false;
+  pilotBot.parachuteActive = false;
+  pilotBot.yaw = Math.atan2(normalizedX, -normalizedZ);
+  return true;
+}
+
+function assignPilotBotTarget(pilotBot) {
+  const centerX = TEMPLE_BOT_POSITION.x;
+  const centerZ = TEMPLE_BOT_POSITION.z;
+  const currentX = Number.isFinite(pilotBot.position?.x) ? pilotBot.position.x : centerX;
+  const currentZ = Number.isFinite(pilotBot.position?.z) ? pilotBot.position.z : centerZ;
+  const currentAngle = Math.atan2(currentZ - centerZ, currentX - centerX);
+  const orbitStep = (Math.random() * 0.55 + 0.35) * randomSignedOneOrMinusOne();
+  const orbitAngle = currentAngle + orbitStep;
+  pilotBotState.orbitAngle = orbitAngle;
+  pilotBotState.orbitRadius = randomInRange(PILOT_BOT_PATROL_RADIUS_MIN, PILOT_BOT_PATROL_RADIUS_MAX);
+  const finalAngle = orbitAngle + randomSignedOneOrMinusOne() * PILOT_BOT_TARGET_JITTER_DEG;
+  let nextX = centerX + Math.cos(finalAngle) * pilotBotState.orbitRadius;
+  let nextZ = centerZ + Math.sin(finalAngle) * pilotBotState.orbitRadius;
+
+  if (!Number.isFinite(nextX)) {
+    nextX = centerX;
+  }
+  if (!Number.isFinite(nextZ)) {
+    nextZ = centerZ;
+  }
+
+  const halfExtent = Number.isFinite(SIMULATION_CONFIG.worldHalfExtent) ? SIMULATION_CONFIG.worldHalfExtent - 2 : 246;
+  pilotBotState.targetX = clampPilotPosition(nextX, -halfExtent, halfExtent);
+  pilotBotState.targetZ = clampPilotPosition(nextZ, -halfExtent, halfExtent);
+  pilotBotState.ticksUntilTargetChange =
+    PILOT_BOT_TARGET_TTL_MIN_TICKS + Math.floor(Math.random() * (PILOT_BOT_TARGET_TTL_MAX_TICKS - PILOT_BOT_TARGET_TTL_MIN_TICKS));
+}
+
+function pickPilotBotSpawnPosition() {
+  const centerX = TEMPLE_BOT_POSITION.x;
+  const centerZ = TEMPLE_BOT_POSITION.z;
+  const radius = randomInRange(PILOT_BOT_SPAWN_RADIUS_MIN, PILOT_BOT_SPAWN_RADIUS_MAX);
+  const angle = Math.random() * Math.PI * 2;
+  const x = centerX + Math.cos(angle) * radius;
+  const z = centerZ + Math.sin(angle) * radius;
+  const halfExtent = Number.isFinite(SIMULATION_CONFIG.worldHalfExtent) ? SIMULATION_CONFIG.worldHalfExtent - 2 : 246;
+  return {
+    x: clampPilotPosition(x, -halfExtent, halfExtent),
+    y: 0,
+    z: clampPilotPosition(z, -halfExtent, halfExtent),
+  };
+}
+
+function makeRandomPilotBotAvatar() {
+  const color = randomHexColor();
+  const pattern = PILOT_BOT_PATTERNS[Math.floor(Math.random() * PILOT_BOT_PATTERNS.length)];
+  return { color, pattern };
+}
+
+function randomSignedOneOrMinusOne() {
+  return Math.random() < 0.5 ? -1 : 1;
+}
+
+function randomPilotBotScale() {
+  return randomInRange(PILOT_BOT_MIN_SCALE, PILOT_BOT_MAX_SCALE);
+}
+
+function findNearestRealPlayerForPilotBot(pilotBot) {
+  let nearestPlayer = null;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+
+  for (const playerId of socketsByPlayerId.keys()) {
+    const player = world.getPlayer(playerId);
+    if (!player || player.dead) {
+      continue;
+    }
+
+    const dx = player.position.x - pilotBot.position.x;
+    const dz = player.position.z - pilotBot.position.z;
+    const distance = Math.hypot(dx, dz);
+    if (!Number.isFinite(distance) || distance > nearestDistance) {
+      continue;
+    }
+
+    nearestPlayer = player;
+    nearestDistance = distance;
+  }
+
+  return nearestPlayer;
+}
+
+function clampPilotMovement(value) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(-1, Math.min(1, value));
+}
+
+function isValidPilotBotPattern(pattern) {
+  return PILOT_BOT_PATTERNS.includes(pattern);
+}
+
+function isValidPilotBotColor(color) {
+  return typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color);
+}
+
+function randomInRange(min, max) {
+  return min + Math.random() * (max - min);
+}
+
+function clampPilotPosition(value, min, max) {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(min, Math.min(max, value));
+}
+
+function randomHexColor() {
+  const value = Math.floor(Math.random() * 0xffffff);
+  return `#${value.toString(16).padStart(6, "0")}`;
+}
+
+function enforceTempleBotState() {
+  let bot = world.getPlayer(TEMPLE_BOT_ID);
+  if (!bot) {
+    bot = spawnTempleBot();
+    if (!bot) {
+      return;
+    }
+  }
+
+  if (bot.name !== "") {
+    bot.setName("");
+  }
+  if (bot.avatar.color !== TEMPLE_BOT_AVATAR.color || bot.avatar.pattern !== TEMPLE_BOT_AVATAR.pattern) {
+    bot.setAvatar(TEMPLE_BOT_AVATAR);
+  }
+  if (bot.dead) {
+    bot.respawn(TEMPLE_BOT_POSITION);
+    bot.onGround = true;
+  }
 }
 
 function cleanupPlayerSession(connection) {
@@ -423,6 +773,19 @@ function onFrame(connection, opcode, payload) {
 
     if (message.action === "summonMeteorStrike") {
       world.summonMeteorStrikeForPlayer(connection.playerId, SIMULATION_CONFIG);
+      return;
+    }
+
+    if (message.action === "sitOnPlayer") {
+      if (typeof message.targetPlayerId === "string") {
+        world.sitOnPlayer(connection.playerId, message.targetPlayerId);
+      }
+      return;
+    }
+
+    if (message.action === "dismountPlayer") {
+      world.dismountPlayer(connection.playerId);
+      return;
     }
   }
 }

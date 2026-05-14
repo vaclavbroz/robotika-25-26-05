@@ -13,10 +13,12 @@ export class PlayerState {
     dead,
     deadTimerRemaining,
     movementLockRemaining,
+    mountedOnPlayerId,
     moveX,
     moveZ,
     yaw,
     pitch,
+    scale,
     avatar,
   }) {
     this.playerId = playerId;
@@ -32,10 +34,12 @@ export class PlayerState {
     this.dead = dead;
     this.deadTimerRemaining = deadTimerRemaining;
     this.movementLockRemaining = Number.isFinite(movementLockRemaining) ? movementLockRemaining : 0;
+    this.mountedOnPlayerId = mountedOnPlayerId ?? null;
     this.moveX = moveX;
     this.moveZ = moveZ;
     this.yaw = yaw;
     this.pitch = pitch;
+    this.scale = normalizePlayerScale(scale);
     this.avatar = {
       color: normalizeAvatarColor(avatar?.color),
       pattern: sanitizeAvatarPattern(avatar?.pattern),
@@ -57,10 +61,12 @@ export class PlayerState {
       dead: false,
       deadTimerRemaining: 0,
       movementLockRemaining: 0,
+      mountedOnPlayerId: null,
       moveX: 0,
       moveZ: 0,
       yaw: 0,
       pitch: 0,
+      scale: 1,
       avatar: {
         color: "#3c74d4",
         pattern: "stripes",
@@ -85,6 +91,10 @@ export class PlayerState {
     };
   }
 
+  setScale(rawScale) {
+    this.scale = normalizePlayerScale(rawScale);
+  }
+
   requestJump() {
     this.jumpRequested = true;
   }
@@ -97,6 +107,14 @@ export class PlayerState {
     this.yaw = normalizeAngle(input.yaw);
     this.pitch = clamp(input.pitch, -Math.PI / 2, Math.PI / 2);
     if (this.movementLockRemaining > 0) {
+      this.moveX = 0;
+      this.moveZ = 0;
+      this.jumpRequested = false;
+      this.jetpackActive = false;
+      this.parachuteActive = false;
+      return;
+    }
+    if (this.mountedOnPlayerId !== null) {
       this.moveX = 0;
       this.moveZ = 0;
       this.jumpRequested = false;
@@ -123,6 +141,7 @@ export class PlayerState {
   simulateTick(dtSeconds, config) {
     if (this.dead) {
       this.movementLockRemaining = 0;
+      this.mountedOnPlayerId = null;
       this.moveX = 0;
       this.moveZ = 0;
       this.jumpRequested = false;
@@ -219,6 +238,7 @@ export class PlayerState {
     this.dead = false;
     this.deadTimerRemaining = 0;
     this.movementLockRemaining = 0;
+    this.mountedOnPlayerId = null;
     this.onGround = true;
   }
 
@@ -234,6 +254,7 @@ export class PlayerState {
       return false;
     }
 
+    this.mountedOnPlayerId = null;
     this.velocity.x = 0;
     this.velocity.y = 0;
     this.velocity.z = 0;
@@ -277,11 +298,21 @@ export class PlayerState {
       parachuteActive: this.parachuteActive,
       dead: this.dead,
       deadTimerRemaining: this.deadTimerRemaining,
+      mountedOnPlayerId: this.mountedOnPlayerId,
       name: this.name,
       yaw: this.yaw,
       pitch: this.pitch,
+      scale: this.scale,
       avatar: this.avatar,
     };
+  }
+
+  dismountFromPlayer() {
+    if (this.mountedOnPlayerId === null) {
+      return false;
+    }
+    this.mountedOnPlayerId = null;
+    return true;
   }
 }
 
@@ -345,8 +376,15 @@ function normalizeAvatarColor(rawColor) {
   return "#3c74d4";
 }
 
+function normalizePlayerScale(rawScale) {
+  if (!Number.isFinite(rawScale)) {
+    return 1;
+  }
+  return clamp(rawScale, 0.1, 10);
+}
+
 function sanitizeAvatarPattern(rawPattern) {
-  if (rawPattern === "stripes" || rawPattern === "checker") {
+  if (rawPattern === "stripes" || rawPattern === "checker" || rawPattern === "none") {
     return rawPattern;
   }
   return "stripes";

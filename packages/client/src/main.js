@@ -19,7 +19,7 @@ const GROUND_CONTACT_VISUAL_BIAS = 0.03;
 const PENGUIN_BODY_RADIUS = 0.58;
 const LABEL_PIXELS_TO_WORLD_X = 1.9 / 384;
 const LABEL_PIXELS_TO_WORLD_Y = 0.48 / 96;
-const AVATAR_PATTERNS = new Set(["stripes", "checker"]);
+const AVATAR_PATTERNS = new Set(["stripes", "checker", "none"]);
 const DEFAULT_AVATAR_COLOR = "#3c74d4";
 const DEFAULT_AVATAR_PATTERN = "stripes";
 const MAX_PITCH = THREE.MathUtils.degToRad(75);
@@ -41,6 +41,8 @@ const INPUT_BUTTON_PARACHUTE = 1 << 6;
 const PENGUIN_PICKUP_DISTANCE = 3.1;
 const PENGUIN_HELD_OFFSET_FORWARD = 1.15;
 const PENGUIN_HELD_OFFSET_UP = 0.46;
+const PLAYER_MOUNT_EXTRA_DISTANCE = 1.35;
+const PLAYER_RAYCAST_MAX_DISTANCE = 3.8;
 const PENGUIN_EXPLOSION_FLASH_SECONDS = 0.28;
 const DEBUG_NET = new URLSearchParams(window.location.search).get("debugNet") === "1";
 const WS_PORT = parsePort(import.meta.env.VITE_WS_PORT, 9005);
@@ -49,6 +51,14 @@ const CROSSHAIR_REFERENCE_X = 3;
 const CROSSHAIR_REFERENCE_Y = 3;
 const METEOR_BODY_RADIUS = 3.4;
 const METEOR_TRAIL_INTERVAL = 0.015;
+const WEATHER_STATE_CLEAR = "clear";
+const WEATHER_STATE_RAIN = "rain";
+const WEATHER_STATE_SNOW = "snow";
+const WEATHER_RAIN_PARTICLE_COUNT = 180;
+const WEATHER_SNOW_PARTICLE_COUNT = 110;
+const WEATHER_EFFECT_RADIUS = 34;
+const WEATHER_EFFECT_HEIGHT = 24;
+const WEATHER_EFFECT_RESPAWN_MARGIN = 8;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87c9ff);
@@ -168,6 +178,7 @@ const net = {
   samplesByPlayerId: new Map(),
   playerAvatarsById: new Map(),
   blocksByKey: new Map(),
+  weather: WEATHER_STATE_CLEAR,
   meteorStormEnabled: false,
   penguinState: null,
   penguinSamples: [],
@@ -197,6 +208,8 @@ const meteorFx = {
   spawnTimer: 0.04,
 };
 
+const weatherFx = createWeatherFx();
+
 const settingsState = {
   open: false,
   editingCrosshair: false,
@@ -225,6 +238,7 @@ const threatOverlay = document.getElementById("threat-overlay");
 const devOverlay = document.getElementById("dev-overlay");
 const devOverlayTitle = document.getElementById("dev-overlay-title");
 const devOverlayText = document.getElementById("dev-overlay-text");
+const weatherChipValue = document.getElementById("weather-chip-value");
 const settingsOverlay = document.getElementById("settings-overlay");
 const settingsTitle = document.getElementById("settings-title");
 const settingsHome = document.getElementById("settings-home");
@@ -289,8 +303,15 @@ const onKey = (pressed) => (event) => {
       keys.right = pressed;
       break;
     case "Space":
-      keys.jump = pressed;
-      if (pressed) net.jumpQueued = true;
+      if (pressed) {
+        if (tryDismountIfSeated()) {
+          return;
+        }
+        keys.jump = true;
+        net.jumpQueued = true;
+        return;
+      }
+      keys.jump = false;
       break;
     case "ShiftLeft":
     case "ShiftRight":
@@ -453,6 +474,9 @@ renderer.domElement.addEventListener("mousedown", (event) => {
     if (tryAngerPenguinFromPointer(event)) {
       return;
     }
+    if (trySitOnPlayerFromPointer(event)) {
+      return;
+    }
     tryPlaceBuildBlock(event);
   }
 });
@@ -490,6 +514,7 @@ function animate() {
   updatePenguinExplosionFx(dt);
   updateMeteors(dt);
   updateMeteorParticles(dt);
+  updateWeatherFx(dt);
   updateNetDebug();
   updateDeathOverlay();
   updateThreatOverlay();
@@ -558,6 +583,7 @@ function connectToServer() {
     net.playersById.clear();
     net.samplesByPlayerId.clear();
     net.blocksByKey.clear();
+    applyWeatherState(WEATHER_STATE_CLEAR);
     net.meteorStormEnabled = false;
     clearRenderedMeteors();
     meteorFx.seenImpactIds.clear();
@@ -614,6 +640,7 @@ function onServerMessage(message) {
     applyServerPlayerStates(snapshotPlayers, message.snapshot?.tick, { replaceAll: true });
     applyServerBlocks(message.snapshot?.blocks, { replaceAll: true });
     applyServerPenguinState(message.snapshot?.penguin, message.snapshot?.tick, { replaceAll: true });
+    applyWeatherState(message.snapshot?.weather);
     applyMeteorStormState(message.snapshot?.meteorStormEnabled);
     applyMeteorImpacts(message.snapshot?.meteorImpacts);
     return;
@@ -638,6 +665,7 @@ function onServerMessage(message) {
     applyServerPlayerStates(nextPlayers, message.tick, { replaceAll: true });
     applyServerBlocks(message.blocks, { replaceAll: true });
     applyServerPenguinState(message.penguin, message.tick, { replaceAll: true });
+    applyWeatherState(message.weather);
     applyMeteorStormState(message.meteorStormEnabled);
     applyMeteorImpacts(message.meteorImpacts);
     return;
@@ -648,6 +676,7 @@ function onServerMessage(message) {
     applyServerPlayerStates(nextPlayers, message.tick);
     applyServerBlocks(message.blocks);
     applyServerPenguinState(message.penguin, message.tick);
+    applyWeatherState(message.weather);
     applyMeteorStormState(message.meteorStormEnabled);
     applyMeteorImpacts(message.meteorImpacts);
     return;
@@ -658,6 +687,7 @@ function onServerMessage(message) {
     applyServerPlayerStates(nextPlayers, message.tick);
     applyServerBlocks(message.blocks);
     applyServerPenguinState(message.penguin, message.tick);
+    applyWeatherState(message.weather);
     applyMeteorStormState(message.meteorStormEnabled);
     applyMeteorImpacts(message.meteorImpacts);
     return;
@@ -757,6 +787,241 @@ function applyMeteorStormState(enabled) {
   if (!enabled) {
     clearRenderedMeteors();
   }
+}
+
+function applyWeatherState(rawState) {
+  net.weather = sanitizeWeatherState(rawState);
+  updateWeatherChip();
+}
+
+function sanitizeWeatherState(rawState) {
+  if (rawState === WEATHER_STATE_RAIN || rawState === WEATHER_STATE_SNOW) {
+    return rawState;
+  }
+  return WEATHER_STATE_CLEAR;
+}
+
+function updateWeatherChip() {
+  if (weatherChipValue) {
+    weatherChipValue.textContent = weatherLabelForState(net.weather);
+  }
+  document.body.classList.toggle("weather-rain", net.weather === WEATHER_STATE_RAIN);
+  document.body.classList.toggle("weather-snow", net.weather === WEATHER_STATE_SNOW);
+}
+
+function weatherLabelForState(state) {
+  if (state === WEATHER_STATE_RAIN) {
+    return "Dest";
+  }
+  if (state === WEATHER_STATE_SNOW) {
+    return "Snih";
+  }
+  return "Jasno";
+}
+
+function createWeatherFx() {
+  const group = new THREE.Group();
+  scene.add(group);
+  return {
+    group,
+    particles: [],
+    mode: WEATHER_STATE_CLEAR,
+    elapsed: 0,
+    rainGeometry: new THREE.CylinderGeometry(0.014, 0.014, 1.4, 5),
+    rainMaterial: new THREE.MeshBasicMaterial({
+      color: 0xb8d8ff,
+      transparent: true,
+      opacity: 0.5,
+      depthWrite: false,
+    }),
+    snowGeometry: new THREE.SphereGeometry(0.075, 6, 6),
+    snowMaterial: new THREE.MeshStandardMaterial({
+      color: 0xf8fbff,
+      emissive: 0xdfeeff,
+      emissiveIntensity: 0.18,
+      roughness: 0.95,
+      metalness: 0,
+    }),
+    scratchColor: new THREE.Color(),
+  };
+}
+
+function updateWeatherFx(dt) {
+  weatherFx.elapsed += dt;
+  const nextMode = sanitizeWeatherState(net.weather);
+  syncWeatherFxMode(nextMode);
+  updateWeatherAtmosphere(nextMode, dt);
+  if (nextMode === WEATHER_STATE_CLEAR) {
+    return;
+  }
+
+  const centerX = player.position.x;
+  const centerY = player.position.y;
+  const centerZ = player.position.z;
+  for (const particle of weatherFx.particles) {
+    if (particle.kind === WEATHER_STATE_RAIN) {
+      particle.mesh.position.y -= particle.speed * dt;
+      particle.mesh.position.x += particle.driftX * dt;
+      particle.mesh.position.z += particle.driftZ * dt;
+    } else {
+      const sway = Math.sin((weatherFx.elapsed * particle.swaySpeed) + particle.swayOffset) * particle.swayAmount;
+      particle.mesh.position.y -= particle.speed * dt;
+      particle.mesh.position.x += (particle.driftX + sway) * dt;
+      particle.mesh.position.z += (particle.driftZ + (sway * 0.35)) * dt;
+      particle.mesh.rotation.x += 0.5 * dt;
+      particle.mesh.rotation.z += 0.35 * dt;
+    }
+
+    if (shouldRecycleWeatherParticle(particle, centerX, centerY, centerZ)) {
+      resetWeatherParticle(particle, centerX, centerY, centerZ);
+    }
+  }
+}
+
+function syncWeatherFxMode(mode) {
+  if (weatherFx.mode === mode) {
+    return;
+  }
+
+  clearWeatherParticles();
+  weatherFx.mode = mode;
+  weatherFx.group.visible = mode !== WEATHER_STATE_CLEAR;
+
+  const targetCount =
+    mode === WEATHER_STATE_RAIN
+      ? WEATHER_RAIN_PARTICLE_COUNT
+      : mode === WEATHER_STATE_SNOW
+        ? WEATHER_SNOW_PARTICLE_COUNT
+        : 0;
+
+  for (let i = 0; i < targetCount; i += 1) {
+    const particle = createWeatherParticle(mode);
+    weatherFx.particles.push(particle);
+  }
+}
+
+function createWeatherParticle(kind) {
+  const mesh =
+    kind === WEATHER_STATE_RAIN
+      ? new THREE.Mesh(weatherFx.rainGeometry, weatherFx.rainMaterial)
+      : new THREE.Mesh(weatherFx.snowGeometry, weatherFx.snowMaterial);
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  if (kind === WEATHER_STATE_RAIN) {
+    mesh.rotation.z = 0.08;
+  }
+  weatherFx.group.add(mesh);
+  const particle = {
+    kind,
+    mesh,
+    speed: 0,
+    driftX: 0,
+    driftZ: 0,
+    swaySpeed: 0,
+    swayOffset: Math.random() * Math.PI * 2,
+    swayAmount: 0,
+  };
+  resetWeatherParticle(particle, player.position.x, player.position.y, player.position.z);
+  return particle;
+}
+
+function clearWeatherParticles() {
+  for (const particle of weatherFx.particles) {
+    weatherFx.group.remove(particle.mesh);
+  }
+  weatherFx.particles.length = 0;
+}
+
+function resetWeatherParticle(particle, centerX, centerY, centerZ) {
+  const x = centerX + randomWeatherRange(-WEATHER_EFFECT_RADIUS, WEATHER_EFFECT_RADIUS);
+  const z = centerZ + randomWeatherRange(-WEATHER_EFFECT_RADIUS, WEATHER_EFFECT_RADIUS);
+  const groundY = terrainHeight(x, z);
+  const y = Math.max(groundY + 5, centerY + 7 + Math.random() * WEATHER_EFFECT_HEIGHT);
+
+  particle.mesh.position.set(x, y, z);
+  if (particle.kind === WEATHER_STATE_RAIN) {
+    particle.speed = 25 + Math.random() * 10;
+    particle.driftX = -1.8 + Math.random() * 1.2;
+    particle.driftZ = 0.25 + Math.random() * 0.8;
+    particle.mesh.scale.setScalar(0.85 + Math.random() * 0.55);
+  } else {
+    particle.speed = 2.4 + Math.random() * 1.7;
+    particle.driftX = -0.7 + Math.random() * 1.4;
+    particle.driftZ = -0.45 + Math.random() * 0.9;
+    particle.swaySpeed = 1.2 + Math.random() * 1.6;
+    particle.swayAmount = 0.45 + Math.random() * 0.65;
+    particle.mesh.scale.setScalar(0.8 + Math.random() * 0.8);
+  }
+}
+
+function shouldRecycleWeatherParticle(particle, centerX, centerY, centerZ) {
+  const x = particle.mesh.position.x;
+  const y = particle.mesh.position.y;
+  const z = particle.mesh.position.z;
+  if (Math.abs(x - centerX) > WEATHER_EFFECT_RADIUS + WEATHER_EFFECT_RESPAWN_MARGIN) {
+    return true;
+  }
+  if (Math.abs(z - centerZ) > WEATHER_EFFECT_RADIUS + WEATHER_EFFECT_RESPAWN_MARGIN) {
+    return true;
+  }
+  if (y > centerY + WEATHER_EFFECT_HEIGHT + WEATHER_EFFECT_RESPAWN_MARGIN) {
+    return true;
+  }
+  return y < terrainHeight(x, z) - 0.5;
+}
+
+function randomWeatherRange(min, max) {
+  return min + (Math.random() * (max - min));
+}
+
+function updateWeatherAtmosphere(mode, dt) {
+  const visuals = getWeatherVisuals(mode);
+  const lerpAlpha = 1 - Math.exp(-dt * 2.4);
+
+  weatherFx.scratchColor.setHex(visuals.background);
+  scene.background.lerp(weatherFx.scratchColor, lerpAlpha);
+  scene.fog.color.lerp(weatherFx.scratchColor, lerpAlpha);
+
+  weatherFx.scratchColor.setHex(visuals.sky);
+  skyDome.material.color.lerp(weatherFx.scratchColor, lerpAlpha);
+
+  weatherFx.scratchColor.setHex(visuals.terrain);
+  terrainMaterial.color.lerp(weatherFx.scratchColor, lerpAlpha);
+
+  ambient.intensity = THREE.MathUtils.lerp(ambient.intensity, visuals.ambient, lerpAlpha);
+  sun.intensity = THREE.MathUtils.lerp(sun.intensity, visuals.sun, lerpAlpha);
+  bounce.intensity = THREE.MathUtils.lerp(bounce.intensity, visuals.bounce, lerpAlpha);
+}
+
+function getWeatherVisuals(mode) {
+  if (mode === WEATHER_STATE_RAIN) {
+    return {
+      background: 0x6f89a6,
+      sky: 0x7895b4,
+      terrain: 0xd37645,
+      ambient: 0.5,
+      sun: 0.64,
+      bounce: 0.17,
+    };
+  }
+  if (mode === WEATHER_STATE_SNOW) {
+    return {
+      background: 0xc5d6e8,
+      sky: 0xdeebfb,
+      terrain: 0xf0a671,
+      ambient: 0.76,
+      sun: 0.92,
+      bounce: 0.3,
+    };
+  }
+  return {
+    background: 0x87c9ff,
+    sky: 0x94d6ff,
+    terrain: 0xff8533,
+    ambient: 0.62,
+    sun: 1.1,
+    bounce: 0.28,
+  };
 }
 
 function applyMeteorImpacts(impacts) {
@@ -1002,6 +1267,111 @@ function tryPlaceBuildBlock(event) {
   return true;
 }
 
+function trySitOnPlayerFromPointer(event) {
+  if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN || !net.playerId) {
+    return false;
+  }
+
+  const targetPlayerId = getPlayerIdFromPointer(event);
+  if (typeof targetPlayerId !== "string") {
+    return false;
+  }
+
+  const selfState = net.playersById.get(net.playerId);
+  const targetState = net.playersById.get(targetPlayerId);
+  if (!selfState || !targetState || targetState.dead === true) {
+    return false;
+  }
+
+  const selfPosition = selfState.position;
+  const targetPosition = targetState.position;
+  const selfX = Number(selfPosition?.x);
+  const selfY = Number(selfPosition?.y);
+  const selfZ = Number(selfPosition?.z);
+  const targetX = Number(targetPosition?.x);
+  const targetY = Number(targetPosition?.y);
+  const targetZ = Number(targetPosition?.z);
+  if (![selfX, selfY, selfZ, targetX, targetY, targetZ].every(Number.isFinite)) {
+    return false;
+  }
+
+  if (Math.hypot(targetX - selfX, targetY - selfY, targetZ - selfZ) > getPlayerMountDistance(selfState, targetState)) {
+    return false;
+  }
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "sitOnPlayer",
+      targetPlayerId,
+    }),
+  );
+  return true;
+}
+
+function tryDismountIfSeated() {
+  if (
+    !net.connected ||
+    !net.socket ||
+    net.socket.readyState !== WebSocket.OPEN ||
+    !net.playerId
+  ) {
+    return false;
+  }
+
+  const selfState = net.playersById.get(net.playerId);
+  if (typeof selfState?.mountedOnPlayerId !== "string") {
+    return false;
+  }
+
+  net.socket.send(
+    JSON.stringify({
+      type: "interact",
+      action: "dismountPlayer",
+    }),
+  );
+  return true;
+}
+
+function getPlayerIdFromPointer(event) {
+  if (!net.playerId) {
+    return null;
+  }
+
+  const avatarMeshes = getPlayerAvatarClickMeshes();
+  if (avatarMeshes.length === 0) {
+    return null;
+  }
+
+  setPointerNdcFromEvent(event);
+  raycaster.setFromCamera(pointerNdc, camera);
+  raycaster.far = PLAYER_RAYCAST_MAX_DISTANCE;
+  const hits = raycaster.intersectObjects(avatarMeshes, false);
+  for (const hit of hits) {
+    const targetPlayerId = hit.object?.userData?.playerId;
+    if (typeof targetPlayerId === "string" && targetPlayerId !== net.playerId && targetPlayerId !== "__local__") {
+      return targetPlayerId;
+    }
+  }
+  return null;
+}
+
+function getPlayerAvatarClickMeshes() {
+  const clickMeshes = [];
+  for (const [playerId, avatar] of net.playerAvatarsById) {
+    if (playerId === net.playerId || playerId === "__local__") {
+      continue;
+    }
+    if (!avatar?.clickMeshes?.length) {
+      continue;
+    }
+    for (const mesh of avatar.clickMeshes) {
+      clickMeshes.push(mesh);
+    }
+  }
+  return clickMeshes;
+}
+
 function tryDestroyBuildBlock(event) {
   if (!net.connected || !net.socket || net.socket.readyState !== WebSocket.OPEN) {
     return false;
@@ -1209,7 +1579,8 @@ function syncRenderedPlayersFromServer() {
     const terrainY = terrainBaseForSphereAt(x, z, AVATAR_BALL_RADIUS);
     const worldY = terrainY + Math.max(0, y);
     const avatar = getOrCreatePlayerAvatar(playerId);
-    avatar.root.position.set(x, worldY + AVATAR_BALL_RADIUS, z);
+    const avatarScale = applyAvatarScale(avatar, state);
+    avatar.root.position.set(x, worldY + (AVATAR_BALL_RADIUS * avatarScale), z);
     updateAvatarRolling(avatar);
     const yaw = Number(state?.yaw) || 0;
     const pitch = Number(state?.pitch) || 0;
@@ -1243,7 +1614,12 @@ function updateLocalPlayerAvatar() {
 
   const avatar = getOrCreatePlayerAvatar("__local__");
   avatar.root.visible = true;
-  avatar.root.position.set(player.position.x, player.position.y - PLAYER_HEIGHT + AVATAR_BALL_RADIUS, player.position.z);
+  const avatarScale = applyAvatarScale(avatar, state);
+  avatar.root.position.set(
+    player.position.x,
+    player.position.y - PLAYER_HEIGHT + (AVATAR_BALL_RADIUS * avatarScale),
+    player.position.z,
+  );
   updateAvatarRolling(avatar);
   avatar.face.rotation.set(
     THREE.MathUtils.clamp(Number(state.pitch) || 0, -MAX_PITCH, MAX_PITCH) + FACE_PITCH_UP_BIAS,
@@ -1582,6 +1958,19 @@ function getOrCreatePlayerAvatar(playerId) {
   const parachute = createAvatarParachute();
   root.add(parachute);
 
+  const clickMeshes = [];
+  root.traverse((node) => {
+    if (!node || (node.isMesh !== true && node.isSprite !== true)) {
+      return;
+    }
+    if (node === label) {
+      return;
+    }
+    node.userData.playerId = playerId;
+    node.userData.clickTarget = true;
+    clickMeshes.push(node);
+  });
+
   scene.add(root);
   const avatar = {
     root,
@@ -1595,6 +1984,8 @@ function getOrCreatePlayerAvatar(playerId) {
     labelCanvas: label.userData.labelCanvas,
     labelCtx: label.userData.labelCtx,
     labelName: "",
+    clickMeshes,
+    visualScale: 1,
     appearanceKey: "",
     bodyPatternTexture: null,
     rollingReady: false,
@@ -2562,6 +2953,15 @@ function applyAvatarAppearance(avatar, rawAvatarStyle) {
   avatar.bodyMaterial.needsUpdate = true;
 }
 
+function applyAvatarScale(avatar, state) {
+  const scale = normalizePlayerVisualScale(state?.scale);
+  if (avatar.visualScale !== scale) {
+    avatar.visualScale = scale;
+    avatar.root.scale.setScalar(scale);
+  }
+  return scale;
+}
+
 function createAvatarBodyTexture(colorHex, pattern) {
   const size = 128;
   const canvas = document.createElement("canvas");
@@ -2620,7 +3020,15 @@ function createAvatarBodyTexture(colorHex, pattern) {
 }
 
 function updateAvatarLabel(avatar, rawName) {
+  const hasName = typeof rawName === "string" && rawName.trim().length > 0;
+  if (!hasName) {
+    avatar.label.visible = false;
+    avatar.labelName = "";
+    return;
+  }
+
   const safeName = sanitizeNickname(rawName);
+  avatar.label.visible = true;
   if (avatar.labelName === safeName) {
     return;
   }
@@ -2676,6 +3084,22 @@ function createAvatarLabelSprite() {
   sprite.userData.labelCanvas = canvas;
   sprite.userData.labelCtx = ctx;
   return sprite;
+}
+
+function normalizePlayerVisualScale(rawScale) {
+  const scale = Number(rawScale);
+  if (!Number.isFinite(scale)) {
+    return 1;
+  }
+  return THREE.MathUtils.clamp(scale, 0.1, 10);
+}
+
+function getPlayerMountDistance(a, b) {
+  return getPlayerCollisionRadius(a) + getPlayerCollisionRadius(b) + PLAYER_MOUNT_EXTRA_DISTANCE;
+}
+
+function getPlayerCollisionRadius(state) {
+  return AVATAR_BALL_RADIUS * normalizePlayerVisualScale(state?.scale);
 }
 
 function removePlayerAvatar(playerId) {
@@ -3089,8 +3513,9 @@ function initConnectUi() {
   }
   renderAvatarPreview(net.avatarColor, net.avatarPattern);
   updateConnectUi();
+  updateWeatherChip();
   setHelpStatus(
-    "Enter nickname and connect. Then click panel or press L to capture mouse. SPACE jumps, SHIFT + SPACE uses jetpack, CTRL opens parachute while falling. Left click breaks blocks, right click places them on build platforms. N opens settings, AltGr + Z calls a meteor on your position.",
+    "Enter nickname and connect. Then click panel or press L to capture mouse. SPACE jumps (and dismounts when seated), SHIFT + SPACE uses jetpack, CTRL opens parachute while falling. Left click breaks blocks, right click seats on player or places blocks. N opens settings, AltGr + Z calls a meteor on your position.",
     "Ready",
   );
 }

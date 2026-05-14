@@ -9,6 +9,10 @@
   <body>
     <div id="hud">
       <canvas id="crosshair" width="96" height="96" aria-hidden="true"></canvas>
+      <div id="weather-chip" aria-live="polite">
+        <span id="weather-chip-label">Počasí</span>
+        <strong id="weather-chip-value">Jasno</strong>
+      </div>
       <div id="death-overlay" hidden>
         <div id="death-text">You Died</div>
       </div>
@@ -58,7 +62,7 @@
             </div>
           </div>
         </div>
-        <p id="help-text">WASD to move, SPACE to jump, SHIFT + SPACE to use jetpack, CTRL to open parachute while falling, left click breaks blocks, right click places blocks on build platforms.</p>
+        <p id="help-text">WASD to move, SPACE to jump, SHIFT + SPACE to use jetpack, CTRL to open parachute while falling.</p>
       </div>
     </div>
     <script type="module" src="/src/main.js"></script>

@@ -41,6 +41,10 @@ const METEOR_PLAYER_KILL_RADIUS = 11.5;
 const METEOR_BLOCK_DAMAGE_RADIUS = 10.5;
 const METEOR_STRIKE_HORIZONTAL_JITTER = 1.5;
 const METEOR_STRIKE_LOCK_SECONDS = 3.0;
+const PLAYER_MOUNT_EXTRA_DISTANCE = 1.35;
+const PLAYER_MOUNT_XZ_OFFSET = 0.2;
+const PLAYER_MOUNT_Y_OFFSET = 1.05;
+const PLAYER_MOUNT_Y_CLEARANCE = 0.08;
 const WEATHER_UPDATE_INTERVAL_SECONDS = 600;
 const WEATHER_STATE_CLEAR = "clear";
 const WEATHER_STATE_RAIN = "rain";
@@ -104,6 +108,7 @@ export class WorldState {
     this.resolveTempleFloors(config);
     this.resolveBuildStructureCollisions(config);
     this.resolveBuildStructureFloors(config);
+    this.resolvePlayerMounting();
     const penguinEvent = this.penguin.simulateTick(dtSeconds, config, this.players);
     this.resolveTempleCollisionForBody(this.penguin, PENGUIN_COLLISION_RADIUS);
     this.resolveTempleFloorForBody(this.penguin);
@@ -126,9 +131,18 @@ export class WorldState {
   }
 
   removePlayer(playerId) {
+    for (const player of this.players.values()) {
+      if (player.mountedOnPlayerId === playerId) {
+        player.dismountFromPlayer();
+      }
+    }
+
     const player = this.players.get(playerId);
     this.players.delete(playerId);
     this.penguin.onPlayerRemoved(playerId);
+    if (player) {
+      player.dismountFromPlayer();
+    }
     return player;
   }
 
@@ -286,15 +300,116 @@ export class WorldState {
     return player.kill(config);
   }
 
+  sitOnPlayer(riderPlayerId, targetPlayerId) {
+    const rider = this.getPlayer(riderPlayerId);
+    const target = this.getPlayer(targetPlayerId);
+    if (!rider || !target) {
+      return false;
+    }
+    if (rider.dead || target.dead) {
+      return false;
+    }
+    if (typeof targetPlayerId !== "string" || targetPlayerId === riderPlayerId) {
+      return false;
+    }
+
+    const riderX = rider.position.x;
+    const riderY = rider.position.y;
+    const riderZ = rider.position.z;
+    if (!Number.isFinite(riderX) || !Number.isFinite(riderY) || !Number.isFinite(riderZ)) {
+      return false;
+    }
+    if (!canPlayersMountEachOther(rider, target)) {
+      return false;
+    }
+
+    if (this.wouldCreateMountCycle(riderPlayerId, targetPlayerId)) {
+      return false;
+    }
+
+    if (rider.mountedOnPlayerId === targetPlayerId) {
+      rider.dismountFromPlayer();
+      return true;
+    }
+
+    rider.dismountFromPlayer();
+    rider.mountedOnPlayerId = targetPlayerId;
+    rider.moveX = 0;
+    rider.moveZ = 0;
+    rider.jumpRequested = false;
+    rider.jetpackActive = false;
+    rider.parachuteActive = false;
+    return true;
+  }
+
+  dismountPlayer(riderPlayerId) {
+    const rider = this.getPlayer(riderPlayerId);
+    if (!rider) {
+      return false;
+    }
+    return rider.dismountFromPlayer();
+  }
+
+  wouldCreateMountCycle(riderPlayerId, targetPlayerId) {
+    let next = targetPlayerId;
+    while (typeof next === "string") {
+      if (next === riderPlayerId) {
+        return true;
+      }
+      const player = this.getPlayer(next);
+      if (!player || player.mountedOnPlayerId === null) {
+        return false;
+      }
+      next = player.mountedOnPlayerId;
+    }
+    return false;
+  }
+
+  resolvePlayerMounting() {
+    for (const rider of this.players.values()) {
+      const mountTargetId = rider.mountedOnPlayerId;
+      if (!mountTargetId) {
+        continue;
+      }
+
+      const mountTarget = this.getPlayer(mountTargetId);
+      if (!mountTarget || rider.dead || mountTarget.dead) {
+        rider.dismountFromPlayer();
+        continue;
+      }
+
+      if (!canPlayersMountEachOther(rider, mountTarget)) {
+        rider.dismountFromPlayer();
+        continue;
+      }
+
+      const targetRadius = getBodyCollisionRadius(mountTarget, 0.75);
+      const mountOffsetXZ = Math.max(PLAYER_MOUNT_XZ_OFFSET, targetRadius * 0.27);
+      const mountOffsetY = Math.max(PLAYER_MOUNT_Y_OFFSET, targetRadius * 2 + PLAYER_MOUNT_Y_CLEARANCE);
+      rider.position.x = mountTarget.position.x + Math.sin(mountTarget.yaw) * mountOffsetXZ;
+      rider.position.z = mountTarget.position.z - Math.cos(mountTarget.yaw) * mountOffsetXZ;
+      rider.position.y = mountTarget.position.y + mountOffsetY;
+      rider.velocity.x = 0;
+      rider.velocity.y = 0;
+      rider.velocity.z = 0;
+      rider.onGround = mountTarget.onGround;
+      rider.moveX = 0;
+      rider.moveZ = 0;
+      rider.jumpRequested = false;
+      rider.jetpackActive = false;
+      rider.parachuteActive = false;
+      rider.yaw = mountTarget.yaw;
+      rider.pitch = mountTarget.pitch;
+    }
+  }
+
   resolvePlayerCollisions(config, previousPositionsById = new Map()) {
-    const players = Array.from(this.players.values()).filter((player) => !player.dead);
+    const players = Array.from(this.players.values()).filter((player) => !player.dead && !player.mountedOnPlayerId);
     if (players.length < 2) {
       return;
     }
 
-    const radius = config.playerCollisionRadius ?? 0.75;
-    const minDistance = radius * 2;
-    const minDistanceSq = minDistance * minDistance;
+    const defaultRadius = config.playerCollisionRadius ?? 0.75;
     const restitution = clamp01(config.playerCollisionRestitution ?? 0.9);
     const iterations = Math.max(1, Math.floor(config.playerCollisionIterations ?? 2));
     const tiny = 1e-8;
@@ -304,6 +419,10 @@ export class WorldState {
         const a = players[i];
         for (let j = i + 1; j < players.length; j += 1) {
           const b = players[j];
+          const radiusA = getBodyCollisionRadius(a, defaultRadius);
+          const radiusB = getBodyCollisionRadius(b, defaultRadius);
+          const minDistance = radiusA + radiusB;
+          const minDistanceSq = minDistance * minDistance;
 
           const dx = b.position.x - a.position.x;
           const dy = b.position.y - a.position.y;
@@ -406,12 +525,13 @@ export class WorldState {
   }
 
   resolveTempleCollisions(config) {
-    const radius = config.playerCollisionRadius ?? 0.75;
+    const defaultRadius = config.playerCollisionRadius ?? 0.75;
 
     for (const player of this.players.values()) {
       if (player.dead) {
         continue;
       }
+      const radius = getBodyCollisionRadius(player, defaultRadius);
       this.resolveTempleCollisionForBody(player, radius);
       player.enforceWorldBounds(config);
       if (enforceGroundContact(player, config)) {
@@ -432,12 +552,13 @@ export class WorldState {
   }
 
   resolveBuildStructureCollisions(config) {
-    const radius = config.playerCollisionRadius ?? 0.75;
+    const defaultRadius = config.playerCollisionRadius ?? 0.75;
 
     for (const player of this.players.values()) {
       if (player.dead) {
         continue;
       }
+      const radius = getBodyCollisionRadius(player, defaultRadius);
 
       for (const block of this.blocks.values()) {
         resolveHorizontalBoxCollisionForBody(player, getBlockBounds(block), radius);
@@ -784,6 +905,32 @@ function resolveHorizontalBoxCollisionForBody(body, bounds, radius) {
   } else if (body.velocity && Math.sign(dz) === Math.sign(body.velocity.z) && Math.abs(body.velocity.z) > 0) {
     body.velocity.z = 0;
   }
+}
+
+function getBodyCollisionRadius(body, defaultRadius) {
+  if (!body || !Number.isFinite(defaultRadius) || defaultRadius <= 0) {
+    return 0.75;
+  }
+
+  const scale = Number(body.scale);
+  if (!Number.isFinite(scale)) {
+    return defaultRadius;
+  }
+
+  return defaultRadius * clamp(scale, 0.1, 10);
+}
+
+function getPlayerMountDistance(a, b) {
+  const radiusA = getBodyCollisionRadius(a, 0.75);
+  const radiusB = getBodyCollisionRadius(b, 0.75);
+  return radiusA + radiusB + PLAYER_MOUNT_EXTRA_DISTANCE;
+}
+
+function canPlayersMountEachOther(a, b) {
+  if (!a || !b) {
+    return false;
+  }
+  return isWithinInteractDistance(a, b.position.x, b.position.y, b.position.z, getPlayerMountDistance(a, b));
 }
 
 function isWithinInteractDistance(player, x, y, z, maxDistance) {

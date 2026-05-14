@@ -3,12 +3,7 @@ export const HALF_BLOCK_SIZE = BLOCK_SIZE * 0.5;
 export const PLATFORM_THICKNESS = 0.9;
 export const BUILD_INTERACT_DISTANCE = 8.5;
 
-export const BUILD_PLATFORMS = [
-  { platformId: "north", x: 0, z: -38, width: 12, depth: 12, topY: 0.55 },
-  { platformId: "east", x: 34, z: -8, width: 10, depth: 10, topY: 0.7 },
-  { platformId: "west", x: -34, z: 12, width: 10, depth: 10, topY: 0.62 },
-  { platformId: "south", x: 12, z: 36, width: 14, depth: 10, topY: 0.82 },
-];
+export const BUILD_PLATFORMS = [];
 
 export function makeBlockKey(x, y, z) {
   return `${x},${y},${z}`;
