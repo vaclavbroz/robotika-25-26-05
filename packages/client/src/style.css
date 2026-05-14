@@ -324,6 +324,36 @@ body.weather-snow #weather-chip {
   font-size: 13px;
 }
 
+#scale-row {
+  display: grid;
+  grid-template-columns: auto minmax(120px, 1fr) 64px 42px;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+}
+
+#scale-input {
+  min-width: 120px;
+  accent-color: #74b0ff;
+}
+
+#scale-number-input {
+  width: 64px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 7px;
+  color: #f4f8ff;
+  padding: 6px 7px;
+  font: inherit;
+}
+
+#scale-output {
+  min-width: 36px;
+  text-align: right;
+  color: #f4f8ff;
+  opacity: 0.92;
+}
+
 #avatar-preview {
   width: 44px;
   height: 44px;
@@ -388,7 +418,9 @@ body.weather-snow #weather-chip {
 #connect-btn[disabled],
 #nick-input[disabled],
 #color-input[disabled],
-#pattern-select[disabled] {
+#pattern-select[disabled],
+#scale-input[disabled],
+#scale-number-input[disabled] {
   opacity: 0.6;
   cursor: default;
 }

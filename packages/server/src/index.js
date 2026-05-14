@@ -36,7 +36,7 @@ const SIMULATION_CONFIG = {
   friction: 16.0,
   airFriction: 2.0,
   worldHalfExtent: 248.0,
-  respawnPosition: { x: 0, y: 0, z: 0 },
+  respawnPosition: { x: 0, y: 0, z: 24 },
   playerCollisionRadius: 0.75,
   playerCollisionRestitution: 0.93,
   playerCollisionIterations: 3,
@@ -61,11 +61,13 @@ const PILOT_BOT_PATROL_RADIUS_MIN = 24;
 const PILOT_BOT_PATROL_RADIUS_MAX = 70;
 const PILOT_BOT_DIRECTION_EPSILON = 0.45;
 const PILOT_BOT_TURN_CHANCE = 0.018;
+const PILOT_BOT_TURN_SPEED = 6.0;
 const PILOT_BOT_TARGET_JITTER_DEG = Math.PI * 0.12;
 const PILOT_BOT_MIN_STRIDE = 0.22;
 const PILOT_BOT_MAX_STRIDE = 0.4;
 const PILOT_BOT_MIN_SCALE = 0.1;
 const PILOT_BOT_MAX_SCALE = 10;
+const PILOT_BOT_IGNORE_PLAYER_SCALE_MAX = 0.3;
 const PILOT_BOT_MOUNT_DURATION_TICKS = TICK_HZ * 60;
 const PILOT_BOT_PLAYER_SCAN_INTERVAL_TICKS = TICK_HZ * 60 * 3;
 const PILOT_BOT_TARGET_TTL_MIN_TICKS = 130;
@@ -187,6 +189,7 @@ function shutdown(exitCode) {
 function initPlayerSession(connection) {
   const playerId = randomUUID();
   const playerState = world.createPlayer(playerId);
+  playerState.respawn(SIMULATION_CONFIG.respawnPosition);
   socketsByPlayerId.set(playerId, connection);
   connection.playerId = playerId;
 
@@ -319,7 +322,12 @@ function updatePilotBot() {
 
   if (pilotBotState.followPlayerId) {
     const targetPlayer = world.getPlayer(pilotBotState.followPlayerId);
-    if (!targetPlayer || targetPlayer.dead || !socketsByPlayerId.has(targetPlayer.playerId)) {
+    if (
+      !targetPlayer ||
+      targetPlayer.dead ||
+      !socketsByPlayerId.has(targetPlayer.playerId) ||
+      isPlayerTooSmallForPilotBot(targetPlayer)
+    ) {
       pilotBotState.followPlayerId = null;
       assignPilotBotTarget(pilotBot);
     } else if (movePilotBotTowardPlayer(pilotBot, targetPlayer)) {
@@ -356,14 +364,14 @@ function movePilotBotTowardTarget(pilotBot) {
   const normalizedX = dx / distance;
   const normalizedZ = dz / distance;
   const stride = PILOT_BOT_MIN_STRIDE + Math.random() * (PILOT_BOT_MAX_STRIDE - PILOT_BOT_MIN_STRIDE);
-  pilotBot.moveX = normalizedX * stride;
-  pilotBot.moveZ = normalizedZ * stride;
+  turnPilotBotToward(pilotBot, Math.atan2(normalizedX, -normalizedZ));
+  pilotBot.moveX = Math.sin(pilotBot.yaw) * stride;
+  pilotBot.moveZ = -Math.cos(pilotBot.yaw) * stride;
   pilotBot.moveX = clampPilotMovement(pilotBot.moveX);
   pilotBot.moveZ = clampPilotMovement(pilotBot.moveZ);
   pilotBot.jumpRequested = false;
   pilotBot.jetpackActive = false;
   pilotBot.parachuteActive = false;
-  pilotBot.yaw = Math.atan2(normalizedX, -normalizedZ);
 }
 
 function movePilotBotTowardPlayer(pilotBot, targetPlayer) {
@@ -385,12 +393,12 @@ function movePilotBotTowardPlayer(pilotBot, targetPlayer) {
   const normalizedX = dx / distance;
   const normalizedZ = dz / distance;
   const stride = PILOT_BOT_MIN_STRIDE + Math.random() * (PILOT_BOT_MAX_STRIDE - PILOT_BOT_MIN_STRIDE);
-  pilotBot.moveX = clampPilotMovement(normalizedX * stride);
-  pilotBot.moveZ = clampPilotMovement(normalizedZ * stride);
+  turnPilotBotToward(pilotBot, Math.atan2(normalizedX, -normalizedZ));
+  pilotBot.moveX = clampPilotMovement(Math.sin(pilotBot.yaw) * stride);
+  pilotBot.moveZ = clampPilotMovement(-Math.cos(pilotBot.yaw) * stride);
   pilotBot.jumpRequested = false;
   pilotBot.jetpackActive = false;
   pilotBot.parachuteActive = false;
-  pilotBot.yaw = Math.atan2(normalizedX, -normalizedZ);
   return true;
 }
 
@@ -451,6 +459,11 @@ function randomPilotBotScale() {
   return randomInRange(PILOT_BOT_MIN_SCALE, PILOT_BOT_MAX_SCALE);
 }
 
+function turnPilotBotToward(pilotBot, targetYaw) {
+  const currentYaw = Number.isFinite(pilotBot.yaw) ? pilotBot.yaw : targetYaw;
+  pilotBot.yaw = rotateTowardsAngle(currentYaw, targetYaw, PILOT_BOT_TURN_SPEED * SIM_DT_SECONDS);
+}
+
 function findNearestRealPlayerForPilotBot(pilotBot) {
   let nearestPlayer = null;
   let nearestDistance = Number.POSITIVE_INFINITY;
@@ -458,6 +471,9 @@ function findNearestRealPlayerForPilotBot(pilotBot) {
   for (const playerId of socketsByPlayerId.keys()) {
     const player = world.getPlayer(playerId);
     if (!player || player.dead) {
+      continue;
+    }
+    if (isPlayerTooSmallForPilotBot(player)) {
       continue;
     }
 
@@ -473,6 +489,11 @@ function findNearestRealPlayerForPilotBot(pilotBot) {
   }
 
   return nearestPlayer;
+}
+
+function isPlayerTooSmallForPilotBot(player) {
+  const scale = Number(player?.scale);
+  return Number.isFinite(scale) && scale <= PILOT_BOT_IGNORE_PLAYER_SCALE_MAX;
 }
 
 function clampPilotMovement(value) {
@@ -492,6 +513,14 @@ function isValidPilotBotColor(color) {
 
 function randomInRange(min, max) {
   return min + Math.random() * (max - min);
+}
+
+function rotateTowardsAngle(current, target, maxDelta) {
+  const delta = Math.atan2(Math.sin(target - current), Math.cos(target - current));
+  if (Math.abs(delta) <= maxDelta) {
+    return target;
+  }
+  return current + Math.sign(delta) * maxDelta;
 }
 
 function clampPilotPosition(value, min, max) {
@@ -723,6 +752,7 @@ function onFrame(connection, opcode, payload) {
     if (player) {
       player.setName(message.name);
       player.setAvatar(message.avatar);
+      player.setScale(message.scale);
     }
     return;
   }

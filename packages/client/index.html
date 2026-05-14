@@ -61,6 +61,12 @@
               <canvas id="avatar-preview-canvas" width="72" height="72"></canvas>
             </div>
           </div>
+          <div id="scale-row">
+            <label for="scale-input">Size</label>
+            <input id="scale-input" type="range" min="0.1" max="10" step="0.1" value="1" />
+            <input id="scale-number-input" type="number" min="0.1" max="10" step="0.1" value="1" />
+            <output id="scale-output" for="scale-input">1x</output>
+          </div>
         </div>
         <p id="help-text">WASD to move, SPACE to jump, SHIFT + SPACE to use jetpack, CTRL to open parachute while falling.</p>
       </div>

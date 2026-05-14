@@ -378,11 +378,6 @@ export class WorldState {
         continue;
       }
 
-      if (!canPlayersMountEachOther(rider, mountTarget)) {
-        rider.dismountFromPlayer();
-        continue;
-      }
-
       const targetRadius = getBodyCollisionRadius(mountTarget, 0.75);
       const mountOffsetXZ = Math.max(PLAYER_MOUNT_XZ_OFFSET, targetRadius * 0.27);
       const mountOffsetY = Math.max(PLAYER_MOUNT_Y_OFFSET, targetRadius * 2 + PLAYER_MOUNT_Y_CLEARANCE);

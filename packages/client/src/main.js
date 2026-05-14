@@ -168,6 +168,7 @@ const net = {
   nickname: "pilot",
   avatarColor: DEFAULT_AVATAR_COLOR,
   avatarPattern: DEFAULT_AVATAR_PATTERN,
+  avatarScale: 1,
   playerId: null,
   tickRate: INPUT_SEND_HZ,
   interpolationDelayMs: (INTERPOLATION_BACK_TICKS / INPUT_SEND_HZ) * 1000,
@@ -251,6 +252,9 @@ const nickInput = document.getElementById("nick-input");
 const connectButton = document.getElementById("connect-btn");
 const colorInput = document.getElementById("color-input");
 const patternSelect = document.getElementById("pattern-select");
+const scaleInput = document.getElementById("scale-input");
+const scaleNumberInput = document.getElementById("scale-number-input");
+const scaleOutput = document.getElementById("scale-output");
 const avatarPreviewCanvas = document.getElementById("avatar-preview-canvas");
 const CLIENT_UPDATE_OVERLAY_DEBOUNCE_MS = 160;
 
@@ -387,6 +391,12 @@ if (colorInput) {
 }
 if (patternSelect) {
   patternSelect.addEventListener("change", onAvatarOptionsChanged);
+}
+if (scaleInput) {
+  scaleInput.addEventListener("input", () => onScaleInputChanged(scaleInput.value));
+}
+if (scaleNumberInput) {
+  scaleNumberInput.addEventListener("input", () => onScaleInputChanged(scaleNumberInput.value));
 }
 if (editCrosshairButton) {
   editCrosshairButton.addEventListener("click", openCrosshairEditor);
@@ -559,6 +569,7 @@ function connectToServer() {
           color: net.avatarColor,
           pattern: net.avatarPattern,
         },
+        scale: net.avatarScale,
       }),
     );
     hideDevOverlay();
@@ -1056,6 +1067,7 @@ function pushSample(playerId, state, tick, nowMs) {
     x: Number(position.x) || 0,
     y: Number(position.y) || 0,
     z: Number(position.z) || 0,
+    yaw: Number(state?.yaw) || 0,
   };
 
   let samples = net.samplesByPlayerId.get(playerId);
@@ -1558,7 +1570,7 @@ function syncLocalPlayerFromServer() {
   const y = sample ? sample.y : Number(authoritative.position.y) || 0;
   const terrainY = terrainBaseForSphereAt(x, z, AVATAR_BALL_RADIUS);
   const worldY = terrainY + Math.max(0, y);
-  player.position.set(x, worldY + PLAYER_HEIGHT, z);
+  player.position.set(x, worldY + getScaledPlayerHeight(), z);
 }
 
 function syncRenderedPlayersFromServer() {
@@ -1582,7 +1594,7 @@ function syncRenderedPlayersFromServer() {
     const avatarScale = applyAvatarScale(avatar, state);
     avatar.root.position.set(x, worldY + (AVATAR_BALL_RADIUS * avatarScale), z);
     updateAvatarRolling(avatar);
-    const yaw = Number(state?.yaw) || 0;
+    const yaw = Number(sample?.yaw ?? state?.yaw) || 0;
     const pitch = Number(state?.pitch) || 0;
     avatar.face.rotation.set(
       THREE.MathUtils.clamp(pitch, -MAX_PITCH, MAX_PITCH) + FACE_PITCH_UP_BIAS,
@@ -1590,7 +1602,7 @@ function syncRenderedPlayersFromServer() {
       0,
       "YXZ",
     );
-    updateAvatarEquipment(avatar, state);
+    updateAvatarEquipment(avatar, state, yaw);
     applyAvatarAppearance(avatar, state?.avatar);
     updateAvatarLabel(avatar, state?.name);
   }
@@ -1617,7 +1629,7 @@ function updateLocalPlayerAvatar() {
   const avatarScale = applyAvatarScale(avatar, state);
   avatar.root.position.set(
     player.position.x,
-    player.position.y - PLAYER_HEIGHT + (AVATAR_BALL_RADIUS * avatarScale),
+    player.position.y - getScaledPlayerHeight() + (AVATAR_BALL_RADIUS * avatarScale),
     player.position.z,
   );
   updateAvatarRolling(avatar);
@@ -1632,7 +1644,7 @@ function updateLocalPlayerAvatar() {
   updateAvatarLabel(avatar, state.name);
 }
 
-function updateAvatarEquipment(avatar, state) {
+function updateAvatarEquipment(avatar, state, visualYaw = Number(state?.yaw) || 0) {
   if (!avatar) {
     return;
   }
@@ -1640,7 +1652,7 @@ function updateAvatarEquipment(avatar, state) {
   const dead = state?.dead === true;
   const jetpackVisible = state?.jetpackActive === true && !dead;
   const parachuteVisible = state?.parachuteActive === true && !dead;
-  const yaw = Number(state?.yaw) || 0;
+  const yaw = visualYaw;
 
   if (avatar.jetpack) {
     avatar.jetpack.visible = jetpackVisible;
@@ -1668,11 +1680,24 @@ function updateCamera() {
     orbitDirection.normalize();
   }
 
-  const distance = cameraMode.index === 1 ? THIRD_PERSON_CAMERA_DISTANCE : -THIRD_PERSON_FRONT_DISTANCE;
+  const playerScale = getLocalPlayerVisualScale();
+  const cameraScale = Math.max(0.35, playerScale);
+  const baseDistance = cameraMode.index === 1 ? THIRD_PERSON_CAMERA_DISTANCE : -THIRD_PERSON_FRONT_DISTANCE;
+  const distance = baseDistance * cameraScale;
   camera.position.copy(headPosition).addScaledVector(orbitDirection, -distance);
-  const minCameraY = terrainBaseForSphereAt(camera.position.x, camera.position.z, 0.2) + 0.6;
+  camera.position.y += THIRD_PERSON_CAMERA_HEIGHT * cameraScale;
+  const minCameraY = terrainBaseForSphereAt(camera.position.x, camera.position.z, 0.2) + 0.6 * cameraScale;
   camera.position.y = Math.max(camera.position.y, minCameraY);
   cameraTarget.copy(headPosition);
+}
+
+function getLocalPlayerVisualScale() {
+  const state = net.playerId ? net.playersById.get(net.playerId) : null;
+  return normalizePlayerVisualScale(state?.scale);
+}
+
+function getScaledPlayerHeight() {
+  return PLAYER_HEIGHT * getLocalPlayerVisualScale();
 }
 
 function createBuildScene() {
@@ -2841,7 +2866,9 @@ function updateAvatarRolling(avatar) {
   }
 
   rollAxis.set(rollDelta.z, 0, -rollDelta.x).normalize();
-  const angle = distance / AVATAR_BALL_RADIUS;
+  const visualScale = Number.isFinite(avatar.visualScale) ? avatar.visualScale : 1;
+  const ballRadius = AVATAR_BALL_RADIUS * Math.max(0.1, visualScale);
+  const angle = distance / ballRadius;
   rollQuat.setFromAxisAngle(rollAxis, angle);
   avatar.ball.quaternion.premultiply(rollQuat);
 }
@@ -3094,6 +3121,13 @@ function normalizePlayerVisualScale(rawScale) {
   return THREE.MathUtils.clamp(scale, 0.1, 10);
 }
 
+function formatPlayerScale(scale) {
+  if (scale >= 1) {
+    return `${Number(scale.toFixed(1))}x`;
+  }
+  return `1/${Number((1 / scale).toFixed(1))}x`;
+}
+
 function getPlayerMountDistance(a, b) {
   return getPlayerCollisionRadius(a) + getPlayerCollisionRadius(b) + PLAYER_MOUNT_EXTRA_DISTANCE;
 }
@@ -3163,6 +3197,8 @@ function sampleInterpolatedPosition(playerId) {
       x: THREE.MathUtils.lerp(previous.x, current.x, alpha),
       y: THREE.MathUtils.lerp(previous.y, current.y, alpha),
       z: THREE.MathUtils.lerp(previous.z, current.z, alpha),
+      yaw: previous.yaw +
+        Math.atan2(Math.sin(current.yaw - previous.yaw), Math.cos(current.yaw - previous.yaw)) * alpha,
     };
   }
 
@@ -3493,6 +3529,7 @@ function initConnectUi() {
   const savedNickname = window.localStorage.getItem("hra.nickname");
   const savedAvatarColor = window.localStorage.getItem("hra.avatarColor");
   const savedAvatarPattern = window.localStorage.getItem("hra.avatarPattern");
+  const savedAvatarScale = window.localStorage.getItem("hra.avatarScale");
   if (typeof savedNickname === "string" && savedNickname.trim() !== "") {
     net.nickname = sanitizeNickname(savedNickname);
   }
@@ -3501,6 +3538,9 @@ function initConnectUi() {
   }
   if (typeof savedAvatarPattern === "string") {
     net.avatarPattern = sanitizeAvatarPattern(savedAvatarPattern);
+  }
+  if (typeof savedAvatarScale === "string") {
+    net.avatarScale = normalizePlayerVisualScale(savedAvatarScale);
   }
   if (nickInput) {
     nickInput.value = net.nickname;
@@ -3511,6 +3551,7 @@ function initConnectUi() {
   if (patternSelect) {
     patternSelect.value = net.avatarPattern;
   }
+  syncScaleInputs(net.avatarScale);
   renderAvatarPreview(net.avatarColor, net.avatarPattern);
   updateConnectUi();
   updateWeatherChip();
@@ -3529,6 +3570,7 @@ function startConnectFromUi() {
   net.nickname = sanitizeNickname(nickInput?.value);
   net.avatarColor = normalizeAvatarColor(colorInput?.value);
   net.avatarPattern = sanitizeAvatarPattern(patternSelect?.value);
+  net.avatarScale = normalizePlayerVisualScale(scaleNumberInput?.value ?? scaleInput?.value);
   renderAvatarPreview(net.avatarColor, net.avatarPattern);
   if (nickInput) {
     nickInput.value = net.nickname;
@@ -3539,10 +3581,32 @@ function startConnectFromUi() {
   if (patternSelect) {
     patternSelect.value = net.avatarPattern;
   }
+  syncScaleInputs(net.avatarScale);
   window.localStorage.setItem("hra.nickname", net.nickname);
   window.localStorage.setItem("hra.avatarColor", net.avatarColor);
   window.localStorage.setItem("hra.avatarPattern", net.avatarPattern);
+  window.localStorage.setItem("hra.avatarScale", String(net.avatarScale));
   connectToServer();
+}
+
+function onScaleInputChanged(rawValue) {
+  net.avatarScale = normalizePlayerVisualScale(rawValue);
+  syncScaleInputs(net.avatarScale);
+}
+
+function syncScaleInputs(scale) {
+  const normalizedScale = normalizePlayerVisualScale(scale);
+  const value = String(Number(normalizedScale.toFixed(1)));
+  if (scaleInput) {
+    scaleInput.value = value;
+  }
+  if (scaleNumberInput) {
+    scaleNumberInput.value = value;
+  }
+  if (scaleOutput) {
+    scaleOutput.value = formatPlayerScale(normalizedScale);
+    scaleOutput.textContent = formatPlayerScale(normalizedScale);
+  }
 }
 
 function initDevNotifications() {
@@ -3677,6 +3741,12 @@ function updateConnectUi() {
   }
   if (patternSelect) {
     patternSelect.disabled = disabled;
+  }
+  if (scaleInput) {
+    scaleInput.disabled = disabled;
+  }
+  if (scaleNumberInput) {
+    scaleNumberInput.disabled = disabled;
   }
   if (connectButton) {
     connectButton.disabled = disabled;

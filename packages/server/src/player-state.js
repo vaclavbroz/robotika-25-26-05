@@ -168,7 +168,8 @@ export class PlayerState {
     }
 
     const control = this.onGround ? 1 : config.airControl;
-    const accelStep = config.maxAcceleration * control * dtSeconds;
+    const movementSpeedMultiplier = getScaleMovementSpeedMultiplier(this.scale);
+    const accelStep = config.maxAcceleration * movementSpeedMultiplier * control * dtSeconds;
 
     this.velocity.x += this.moveX * accelStep;
     this.velocity.z += this.moveZ * accelStep;
@@ -176,13 +177,13 @@ export class PlayerState {
     const friction = this.onGround ? config.friction : config.airFriction;
     applyHorizontalFriction(this.velocity, friction * dtSeconds);
 
-    clampHorizontalSpeed(this.velocity, config.maxBumpSpeed ?? config.maxSpeed);
+    clampHorizontalSpeed(this.velocity, (config.maxBumpSpeed ?? config.maxSpeed) * movementSpeedMultiplier);
 
     const cooldown = Math.max(0, this.jumpCooldownRemaining - dtSeconds);
     this.jumpCooldownRemaining = cooldown;
 
     if (this.jumpRequested && this.onGround && this.jumpCooldownRemaining <= 0) {
-      this.velocity.y = config.jumpSpeed;
+      this.velocity.y = config.jumpSpeed * getScaleJumpMultiplier(this.scale);
       this.onGround = false;
       this.jumpCooldownRemaining = config.jumpCooldownSeconds;
     }
@@ -381,6 +382,22 @@ function normalizePlayerScale(rawScale) {
     return 1;
   }
   return clamp(rawScale, 0.1, 10);
+}
+
+function getScaleJumpMultiplier(rawScale) {
+  const scale = normalizePlayerScale(rawScale);
+  if (scale < 1) {
+    return 1 + (1 - scale) * 0.25;
+  }
+  return Math.sqrt(scale);
+}
+
+function getScaleMovementSpeedMultiplier(rawScale) {
+  const scale = normalizePlayerScale(rawScale);
+  if (scale < 1) {
+    return 0.8 + scale * 0.2;
+  }
+  return Math.sqrt(scale);
 }
 
 function sanitizeAvatarPattern(rawPattern) {
